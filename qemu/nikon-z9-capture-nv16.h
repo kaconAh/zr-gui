@@ -23,8 +23,162 @@ static unsigned capture_nv16_coordinate(const uint32_t *f, unsigned at, bool y)
     return ((phase + at * scale) << f[0x20 / 4]) >> 14;
 }
 
+/* R3D zoom live view: after each 151 develop (NV16 6048x4032 in RAM) the
+ * firmware runs 1518 -> 1542/1543 on it in vertical stripes (observed: one
+ * output, 1024x4032, scale 1:1, format word 0x41030010, Y and UV base equal,
+ * pitch = full width). Functional: nearest sampling; equal Y/UV bases are
+ * written as interleaved 4:2:2 (Y0 U Y1 V). Format meaning is unproved. */
+static bool raw_pipeline_address(NikonZ9State *s, uint64_t encoded, uint64_t bytes, uint64_t *physical);
+/* Zoom crops carry a source origin in the phase (e.g. 0x1c7c000 = x 1823)
+ * and a step scale<<shift; the photo formula also shifts the phase. */
+static unsigned capture_nv16_zoom_coordinate(const uint32_t *f, unsigned at, bool y)
+{
+    uint64_t phase = f[(y ? 0xc : 8) / 4];
+    uint64_t scale = f[(y ? 0x14 : 0x10) / 4];
+    return (phase + ((uint64_t)at * scale << f[0x20 / 4])) >> 14;
+}
+
+/* Write one zoom output plane set (nearest sampling) from NV16 input. */
+static bool capture_nv16_zoom_output(const uint8_t *input, size_t plane, unsigned w, unsigned h,
+                                     unsigned stride, const uint32_t *f, uint64_t py, uint64_t puv,
+                                     unsigned pitch, bool packed, bool half)
+{
+    unsigned ow = f[0x2c / 4], oh = f[0x30 / 4];
+    if (capture_nv16_zoom_coordinate(f, ow - 1, false) >= w ||
+        capture_nv16_zoom_coordinate(f, oh - 1, true) >= h) { return false; }
+    size_t amount = (size_t)pitch * oh, uvamount = half ? amount / 2 : amount;
+    uint8_t *out = g_malloc0(packed ? amount : amount + uvamount);
+    if (!packed) { memset(out + amount, 128, uvamount); }
+    for (unsigned r = 0; r < oh; r++) {
+        unsigned sy = capture_nv16_zoom_coordinate(f, r, true);
+        for (unsigned x = 0; x < ow; x += 2) {
+            unsigned sx = capture_nv16_zoom_coordinate(f, x, false);
+            unsigned sx1 = capture_nv16_zoom_coordinate(f, x + 1 < ow ? x + 1 : x, false);
+            unsigned cx = sx & ~1u;
+            uint8_t y0 = input[(size_t)sy * stride + sx], y1 = input[(size_t)sy * stride + sx1];
+            uint8_t u = input[plane + (size_t)sy * stride + cx], v = input[plane + (size_t)sy * stride + cx + 1];
+            if (packed) {
+                uint8_t *o = out + (size_t)r * pitch + x * 2;
+                o[0] = y0; o[1] = u; o[2] = y1; o[3] = v;
+                continue;
+            }
+            out[(size_t)r * pitch + x] = y0; out[(size_t)r * pitch + x + 1] = y1;
+            if (!half || !(r & 1)) {
+                size_t at = amount + (size_t)(half ? r / 2 : r) * pitch + x;
+                out[at] = u; out[at + 1] = v;
+            }
+        }
+    }
+    bool ok = address_space_write(&address_space_memory, py, MEMTXATTRS_UNSPECIFIED, out, amount) == MEMTX_OK &&
+        (packed || address_space_write(&address_space_memory, puv, MEMTXATTRS_UNSPECIFIED, out + amount, uvamount) == MEMTX_OK);
+    g_free(out);
+    return ok;
+}
+
+static bool capture_nv16_zoom_prepare(NikonZ9State *s)
+{
+    const uint32_t *src = s->engine1518[0].config;
+    unsigned w = src[0x80 / 4] & 0x7fff, h = src[0x80 / 4] >> 16, stride = src[0x88 / 4];
+    if (s->capture_nv16_requested || !w || !h || w > 16384 || h > 8192 || stride < w || stride > 32768 ||
+        !capture_nv16_span(s, capture_nv16_address(src, 0x100), (uint64_t)stride * h) ||
+        !capture_nv16_span(s, capture_nv16_address(src, 0x108), (uint64_t)stride * h)) { return false; }
+    unsigned outputs = 0;
+    for (unsigned j = 0; j < 3; j++) {
+        const uint32_t *b = s->engine1542_config[6 + j];
+        const uint32_t *f = s->engine1542_config[18 + j];
+        unsigned ow = f[0x2c / 4], oh = f[0x30 / 4], pitch = b[0x38 / 4];
+        if (!f[0]) { continue; }
+        uint64_t y = capture_nv16_address(b, 0x20), uv = capture_nv16_address(b, 0x28);
+        bool packed = y == uv;
+        if (!ow || !oh || ow > 16384 || oh > 8192 || pitch < (packed ? ow * 2 : ow) || pitch > 32768 ||
+            !f[0x10 / 4] || !f[0x14 / 4] || f[0x20 / 4] > 7 ||
+            capture_nv16_coordinate(f, ow - 1, false) >= w ||
+            capture_nv16_coordinate(f, oh - 1, true) >= h ||
+            !capture_nv16_span(s, y, (uint64_t)pitch * oh) ||
+            (!packed && !capture_nv16_span(s, uv, (uint64_t)pitch * oh))) { return false; }
+        outputs++;
+    }
+    if (!outputs) { return false; }
+    memcpy(s->capture_nv16_source, src, sizeof(s->capture_nv16_source));
+    for (unsigned j = 0; j < 3; j++) {
+        memcpy(s->capture_nv16_output[j], s->engine1542_config[6 + j], sizeof(s->capture_nv16_output[j]));
+        memcpy(s->capture_nv16_geometry[j], s->engine1542_config[18 + j], sizeof(s->capture_nv16_geometry[j]));
+    }
+    s->capture_nv16_requested = true; s->capture_nv16_failed = false; s->capture_nv16_zoom = true;
+    s->capture_nv16_requests++;
+    return true;
+}
+
+static void capture_nv16_zoom_try(NikonZ9State *s)
+{
+    const uint32_t *src = s->capture_nv16_source;
+    unsigned w = src[0x80 / 4] & 0x7fff, h = src[0x80 / 4] >> 16, stride = src[0x88 / 4];
+    uint64_t y = capture_nv16_address(src, 0x100), uv = capture_nv16_address(src, 0x108);
+    size_t plane = (size_t)stride * h;
+    uint8_t *input = g_malloc(plane * 2);
+    bool ok = address_space_read(&address_space_memory, y, MEMTXATTRS_UNSPECIFIED, input, plane) == MEMTX_OK &&
+        address_space_read(&address_space_memory, uv, MEMTXATTRS_UNSPECIFIED, input + plane, plane) == MEMTX_OK;
+    for (unsigned j = 0; ok && j < 3; j++) {
+        const uint32_t *b = s->capture_nv16_output[j], *f = s->capture_nv16_geometry[j];
+        if (!f[0]) { continue; }
+        uint64_t py = capture_nv16_address(b, 0x20), puv = capture_nv16_address(b, 0x28);
+        ok = capture_nv16_zoom_output(input, plane, w, h, stride, f, py, puv, b[0x38 / 4], py == puv, false);
+    }
+    /* The same job also feeds the live preview outputs B0..B2 (observed:
+     * 640x480, LCD 1200x800 and 1920x1080 from a centred 2400x1600 crop) into
+     * the C0 ring rows; the display then scans B1. Row choice: every row of
+     * both banks that holds a valid address pair (functional assumption). */
+    unsigned previews = 0;
+    for (unsigned ch = 0; ok && ch < 3; ch++) {
+        const uint32_t *b = s->engine1542_config[3 + ch], *f = s->engine1542_config[15 + ch];
+        unsigned ow = f[0x2c / 4], oh = f[0x30 / 4], pitch = b[0x38 / 4];
+        bool half = !(b[0xc / 4] & 0x10);
+        if (!f[0] || b[0x10 / 4] != 1 || !ow || !oh || (ow & 1) || pitch < ow || pitch > 8192) { continue; }
+        uint64_t ybytes = (uint64_t)pitch * oh, uvbytes = half ? ybytes / 2 : ybytes;
+        for (unsigned bank = 0; bank < 2; bank++) {
+            for (unsigned row = 0; row < 4; row++) {
+                const uint32_t *ring = s->engine1542_config[10];
+                unsigned off = (0x210 + bank * 0x200 + row * 0x80 + ch * 0x10) / 4;
+                uint64_t ey = ring[off] | (uint64_t)ring[off + 1] << 32;
+                uint64_t euv = ring[off + 2] | (uint64_t)ring[off + 3] << 32;
+                uint64_t py, puv;
+                if (!ey || !euv || !raw_pipeline_address(s, ey, ybytes, &py) ||
+                    !raw_pipeline_address(s, euv, uvbytes, &puv) ||
+                    !(py + ybytes <= puv || puv + uvbytes <= py)) { continue; }
+                if (capture_nv16_zoom_output(input, plane, w, h, stride, f, py, puv, pitch, false, half)) { previews++; }
+            }
+        }
+    }
+    s->capture_nv16_zoom_previews += previews;
+    g_free(input);
+    s->capture_nv16_requested = false; s->capture_nv16_zoom = false;
+    if (!ok) { s->capture_nv16_failed = true; return; }
+    s->capture_nv16_zoom_jobs++;
+    if (s->engine1542_config[1][0x10 / 4] == 1) { s->engine1542_pending[1] |= 0x11; }
+    s->engine1542_pending[11] |= 0x20;
+    s->engine1518[0].pending |= 1u << 20;
+    raw_pipeline_irq_update(s); engine1518_update_irq(&s->engine1518[0]);
+    if (s->capture_nv16_zoom_jobs <= 2) {
+        for (unsigned ch = 0; ch < 3; ch++) {
+            const uint32_t *b = s->engine1542_config[3 + ch], *f = s->engine1542_config[15 + ch];
+            const uint32_t *ring = s->engine1542_config[10];
+            unsigned off = (0x210 + ch * 0x10) / 4;
+            fprintf(stderr, "Z9_CAPTURE_NV16_ZOOM_B%u f0=%x f1=%x f8=%x fc=%x f10=%x f14=%x f18=%u f1c=%u f20=%x ow=%u oh=%u"
+                " pitch=%x b3c=%x bc=%x b10=%x ring0=%x:%x/%x:%x a1543=%d/%d c10_1=%x c10_2=%x\n", ch,
+                f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[11], f[12], b[0x38/4], b[0x3c/4], b[0xc/4],
+                b[0x10/4], ring[off+1], ring[off], ring[off+3], ring[off+2],
+                s->engine1543_active[0], s->engine1543_held[0], ring[1], ring[2]);
+        }
+    }
+    const uint32_t *f0 = s->capture_nv16_geometry[0], *b0 = s->capture_nv16_output[0];
+    fprintf(stderr, "Z9_CAPTURE_NV16_ZOOM jobs=%" PRIu64 " source=%" PRIx64 " %ux%u out0=%" PRIx64 " %ux%u pitch=%x fmt=%x;"
+        " previews=%" PRIu64 "; functional stripe copy\n", s->capture_nv16_zoom_jobs, y, w, h, capture_nv16_address(b0, 0x20),
+        f0[0x2c / 4], f0[0x30 / 4], b0[0x38 / 4], b0[0xc / 4], s->capture_nv16_zoom_previews);
+}
+
 static bool capture_nv16_prepare(NikonZ9State *s)
 {
+    if (primary_d980_zoom_live(s)) { return capture_nv16_zoom_prepare(s); }
     const uint32_t *src = s->engine1518[0].config;
     const uint32_t *a = s->engine1542_config[1];
     const uint32_t *c = s->engine1542_config[11];
@@ -88,8 +242,33 @@ static bool capture_nv16_prepare(NikonZ9State *s)
     return true;
 }
 
+static void capture_nv16_reject_dump(NikonZ9State *s)
+{
+    const uint32_t *src = s->engine1518[0].config;
+    const uint32_t *a = s->engine1542_config[1];
+    const uint32_t *c = s->engine1542_config[11];
+    fprintf(stderr, "Z9_CAPTURE_NV16_REJECT req=%d p11=%x p1=%x p1518=%x src80=%x 88=%x 8c=%x bc=%x c0=%x c4=%x d4=%x"
+        " b0=%x b4=%x y=%" PRIx64 " uv=%" PRIx64 " f0=%" PRIx64 " f1=%" PRIx64 " c1=%x c2=%x c3=%x c200=%" PRIx64 " c208=%" PRIx64
+        " a4c=%u a50=%u a38=%x a3c=%x a20=%" PRIx64 " a28=%" PRIx64 "\n",
+        s->capture_nv16_requested, s->engine1542_pending[11], s->engine1542_pending[1], s->engine1518[0].pending,
+        src[0x80/4], src[0x88/4], src[0x8c/4], src[0xbc/4], src[0xc0/4], src[0xc4/4], src[0xd4/4],
+        src[0xb0/4], src[0xb4/4], capture_nv16_address(src,0x100), capture_nv16_address(src,0x108),
+        capture_nv16_address(src,0x110), capture_nv16_address(src,0x118), c[1], c[2], c[3],
+        capture_nv16_address(c,0x200), capture_nv16_address(c,0x208),
+        a[0x4c/4], a[0x50/4], a[0x38/4], a[0x3c/4], capture_nv16_address(a,0x20), capture_nv16_address(a,0x28));
+    for (unsigned j = 0; j < 3; j++) {
+        const uint32_t *b = s->engine1542_config[6 + j];
+        const uint32_t *f = s->engine1542_config[18 + j];
+        fprintf(stderr, "Z9_CAPTURE_NV16_REJECT out%u f0=%x f1=%x f8=%x fc=%x f10=%x f14=%x f18=%u f1c=%u f20=%x f24=%x f28=%x"
+            " ow=%u oh=%u pitch=%x b3c=%x b40=%x bc=%x y=%" PRIx64 " uv=%" PRIx64 "\n", j,
+            f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12],
+            b[0x38/4], b[0x3c/4], b[0x40/4], b[0xc/4], capture_nv16_address(b,0x20), capture_nv16_address(b,0x28));
+    }
+}
+
 static void capture_nv16_cancel(NikonZ9State *s)
 {
+    s->capture_nv16_zoom = false;
     if (s->capture_nv16_requested) {
         s->capture_nv16_requested = false; s->capture_nv16_cancels++;
     }
@@ -100,6 +279,7 @@ static void capture_nv16_try(NikonZ9State *s)
     if (!s->capture_nv16_model || !s->capture_nv16_requested || s->capture_nv16_failed ||
         !s->engine1543_active[1] || s->engine1543_held[1] ||
         !s->engine1518[0].config[0x30 / 4]) { return; }
+    if (s->capture_nv16_zoom) { capture_nv16_zoom_try(s); return; }
     const uint32_t *src = s->capture_nv16_source;
     unsigned w = src[0x80 / 4] & 0x7fff, h = src[0x80 / 4] >> 16;
     unsigned stride = src[0x88 / 4];

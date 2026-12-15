@@ -1,0 +1,1214 @@
+{
+  "_doc": "Camera setup recipes for zrui (ZR FW C2.00). Run: zrui --preset NAME, POST /api/ai/preset {\"name\":...}, MCP zr_preset, or the Presets menu in the GUI. Ops: mode{mode}, menu_item{tab,item} (0-based: tab strip top=0, item 0 = first row of that tab), choose{option} (opens the highlighted item, option 0 = first entry, presses OK), keys{keys:[...]}, close, wait{s}, shutter{full,hold,wait_file}, photo_series{count,hold,wait_file,gap}, touch{x,y}, expect_row{row,why} (fail unless that visible row is highlighted), grid_cell{row,col} (g2 Custom controls grid cell, row 0 = Fn1/Fn2; the grid remembers its cell), group_top (Custom settings list remembers its last item: go to the first item of the current group, e.g. g1), check_mem{addr,value} (xp of a guest RAM word; the recipe fails on mismatch, with soft:true only a warning in the step log). Every step is verified on the LCD (menu open, tab, focus). More ops: mcu_rx{family,hex} (one body-MCU frame into the guest, machine property zr-mcu-rx), toggle{on} (set the ON/OFF switch of the highlighted row, idempotent), expect_enabled (highlighted row is not greyed). playback{action,timeout,count} (P7: open/close playback, next/prev, info_next/info_prev, play, disp, zoom_in, thumbnail, info; see AIControl.playback). slot{slot} (open the highlighted CFexpress/microSD slot dialog and pick 1 = CFexpress, 2 = microSD; ZRUI_SD_CARD=1).",
+  "_menu": [
+    [
+      "Format",
+      "R3D 6K",
+      "r3d-6k"
+    ],
+    [
+      "Format",
+      "N-RAW",
+      "nraw"
+    ],
+    [
+      "Format",
+      "H.265",
+      "h265"
+    ],
+    [
+      "Format",
+      "Photo RAW + JPEG",
+      "photo",
+      "photo-raw-jpeg"
+    ]
+  ],
+  "r3d": {
+    "description": "VIDEO, Video file type = R3D NE 12-bit",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 6
+      },
+      {
+        "op": "choose",
+        "option": 1
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "r3d-6k": {
+    "description": "R3D NE and Frame size/frame rate = [FX] 6048x3402 59.94p (first row).",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 6
+      },
+      {
+        "op": "choose",
+        "option": 1
+      },
+      {
+        "op": "close"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 7
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "nraw": {
+    "description": "VIDEO, Video file type = N-RAW 12-bit",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 6
+      },
+      {
+        "op": "choose",
+        "option": 0
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "h265": {
+    "description": "VIDEO, Video file type = H.265 8-bit (factory default)",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 6
+      },
+      {
+        "op": "choose",
+        "option": 5
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "photo": {
+    "description": "PHOTO live view, menu closed",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "photo"
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "video": {
+    "description": "VIDEO live view, menu closed",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "exposure-manual": {
+    "description": "VIDEO: Video recording menu > Shooting mode options = Manual (list Auto, P, S, A, Manual, U1..U3: walked from its top, so it works from any saved mode; expect_row checks the Manual row). With the still scene (ZRUI_STILL_SCENE=1 / POST /api/still) this removes the AE limit-warning blink (Auto mode hunts: the synthetic scene has no exposure feedback, shutter 1/16000 or 1/30 blinks).",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 5
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "expect_row",
+        "row": 4,
+        "why": "Shooting mode options list: Auto, P, S, A, Manual"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "mic-off": {
+    "description": "VIDEO, Audio input sensitivity = 0 (microphone off; recording without audio). LEFT stops at A, so LEFT x22 then RIGHT = 0 from any start value.",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 37
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left",
+          "left"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "no-standby": {
+    "description": "Custom c3 Power off delay: Menus = 10 min (longest; from 1 min — a menu left open past the delay sends the main CPU to WaitShutdownPhase 0x082012f8, e.g. during a slow NOR write) and Standby timer = No limit (from 1 min; the emulator cannot wake the camera from standby) and Playback = 10 min (from 10 s: a playback screen left alone past the delay turns the LCD off (DSI display off + sleep) and the camera goes to standby, which the emulator cannot leave). Options are picked from the list top, so a value already saved in NOR is fine. zrui runs this once at boot.",
+    "steps": [
+      {
+        "op": "menu_item",
+        "tab": 2,
+        "item": 3
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "group_top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "right"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down"
+        ]
+      },
+      {
+        "op": "choose",
+        "option": 5
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "choose",
+        "option": 7
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "choose",
+        "option": 5
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "zoom-pz": {
+    "description": "VIDEO: g2 Custom controls > Zoom control = Power zoom (third row; the second row is Hi-Res Zoom = role 1, x0=0x51). Role word 0xa03504908 = 2 and the zoom rocker (zr_zoom) calls 0x40f5d744 with x0=0x50, x1=rocker value. Factory start (the g list opens at g1, the grid at Fn1). Done is tapped on the touch screen.",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 2,
+        "item": 7
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "group_top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "right"
+        ]
+      },
+      {
+        "op": "grid_cell",
+        "row": 1,
+        "col": 1
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "expect_row",
+        "row": 2
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "touch",
+        "x": 128,
+        "y": 752
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "h265-5k4-25p": {
+    "description": "VIDEO, H.265 8-bit, Frame size/frame rate = 5376x3024 25p (5.4K). Factory start (the list opens at 3840x2160 29.97p; UP x6).",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 7
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "up",
+          "up",
+          "up",
+          "up",
+          "up",
+          "up"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "zoom-hires": {
+    "description": "VIDEO: g2 Custom controls > Zoom control = Hi-Res Zoom (second row): role 1, the rocker calls 0x40f5d744 with x0=0x51. Factory start.",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 2,
+        "item": 7
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "group_top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "right"
+        ]
+      },
+      {
+        "op": "grid_cell",
+        "row": 1,
+        "col": 1
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down"
+        ]
+      },
+      {
+        "op": "expect_row",
+        "row": 1
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "touch",
+        "x": 128,
+        "y": 752
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "lv-histogram": {
+    "description": "Stock LV histogram (Brightness information) in Display 1: g22 Custom monitor shooting display > Display 1 > tick row 5 (mountain icon) > Done. g20 Brightness information display stays HIST (default). The tick is a toggle: run once on fresh settings (factory default = unticked); running it again unticks it. Works in photo and video LV (Display 1 = the default LV info screen).",
+    "steps": [
+      {
+        "op": "menu_item",
+        "tab": 2,
+        "item": 7
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "group_top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "touch",
+        "x": 1150,
+        "y": 750
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "warm-mode1": {
+    "description": "Custom d11 Warm display colors > Warm display color options = Mode 1 (factory Off; the option list opens at Off, rows Mode 1 / Mode 2 / Off). Setting property 0x0300188a (RAM 0xa0409c530) -> settings image 0xa03606d50+0x46c -> GUI state 0xa035cd790+0x158 (0x4043eb2c). With +0x158 != 0 the stock audio meter paints unlit segments with palette index 0x25 (#282828) instead of 0x30 (#5a5a5a), red elements 0x35 are dropped, and the whole LCD is warm/red. Factory start (the d list opens at d1). Not persistent: ZRUI_FRESH / restart resets it.",
+    "steps": [
+      {
+        "op": "menu_item",
+        "tab": 2,
+        "item": 4
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "group_top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "up",
+          "up",
+          "center"
+        ]
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "warm-mode2": {
+    "description": "Custom d11 Warm display colors > Warm display color options = Mode 2 (factory Off; the option list opens at Off, rows Mode 1 / Mode 2 / Off). Setting property 0x0300188a (RAM 0xa0409c530) -> settings image 0xa03606d50+0x46c -> GUI state 0xa035cd790+0x158 (0x4043eb2c). With +0x158 != 0 the stock audio meter paints unlit segments with palette index 0x25 (#282828) instead of 0x30 (#5a5a5a), red elements 0x35 are dropped, and the whole LCD is warm/red. Factory start (the d list opens at d1). Not persistent: ZRUI_FRESH / restart resets it.",
+    "steps": [
+      {
+        "op": "menu_item",
+        "tab": 2,
+        "item": 4
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "group_top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "up",
+          "center"
+        ]
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "clock-set": {
+    "description": "Clock marked as set (body-MCU RTC status, family 7, 14-byte body, byte 12 = 1 -> clock state 2; the boot frame of the model has 0 = 'clock not set'). Same date/time as the model (2026-10-10 12:34:56; the emulated clock does not run). Without it setting 0x2917 = 1 and VIDEO > Timecode is greyed. Not saved: run after every boot.",
+    "steps": [
+      {
+        "op": "mcu_rx",
+        "family": 7,
+        "hex": "010000001a09090c223800000100"
+      },
+      {
+        "op": "wait",
+        "s": 1
+      }
+    ]
+  },
+  "tc-ltc": {
+    "description": "Timecode on, waiting for an external LTC source: clock-set, VIDEO > Timecode (third row from the bottom) > Record timecodes = On, LTC signal input = ON (the emulator has no LTC signal). Idempotent.",
+    "steps": [
+      {
+        "op": "mcu_rx",
+        "family": 7,
+        "hex": "010000001a09090c223800000100"
+      },
+      {
+        "op": "wait",
+        "s": 1
+      },
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 0
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "up",
+          "up",
+          "up"
+        ]
+      },
+      {
+        "op": "expect_enabled"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "expect_enabled"
+      },
+      {
+        "op": "choose",
+        "option": 0
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "toggle",
+        "on": true
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "tc-on": {
+    "description": "Timecode with the internal generator: clock-set, VIDEO > Timecode > Record timecodes = On, LTC signal input = OFF. Idempotent.",
+    "steps": [
+      {
+        "op": "mcu_rx",
+        "family": 7,
+        "hex": "010000001a09090c223800000100"
+      },
+      {
+        "op": "wait",
+        "s": 1
+      },
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 0
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "up",
+          "up",
+          "up"
+        ]
+      },
+      {
+        "op": "expect_enabled"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "expect_enabled"
+      },
+      {
+        "op": "choose",
+        "option": 0
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "toggle",
+        "on": false
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "zoom-zoom": {
+    "description": "VIDEO: g2 Custom controls > Zoom control = Zoom (1st row, factory default). Undoes zoom-pz / zoom-hires.",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 2,
+        "item": 7
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "group_top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "right"
+        ]
+      },
+      {
+        "op": "grid_cell",
+        "row": 1,
+        "col": 1
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": []
+      },
+      {
+        "op": "expect_row",
+        "row": 0
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "touch",
+        "x": 128,
+        "y": 752
+      },
+      {
+        "op": "close"
+      },
+      {
+        "op": "check_mem",
+        "addr": "0xa03504908",
+        "value": 0,
+        "soft": true
+      }
+    ]
+  },
+  "standby-1m": {
+    "description": "Custom c3 Power off delay > Standby timer = 1 min (factory value; option 3 from the list top: 10 s, 20 s, 30 s, 1 min). Used by POST /api/settings/save: the standby shutdown is when the firmware writes its settings to NOR. Do not press keys afterwards if you want the shutdown.",
+    "steps": [
+      {
+        "op": "menu_item",
+        "tab": 2,
+        "item": 3
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "group_top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "right"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "choose",
+        "option": 3
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "playback-info": {
+    "description": "Playback menu > Playback display options: tick Exposure info, Highlights, RGB histogram, Shooting data and Overview (factory: only None (picture only)), Done. Then in playback info_next/info_prev (down/up) cycle the pages: file info, exposure, highlights, RGB histogram (stock 0x4081b978 mode 2), shooting data, overview. The ticks toggle: run once on fresh settings.",
+    "steps": [
+      {
+        "op": "menu_item",
+        "tab": 3,
+        "item": 2
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "right",
+          "down",
+          "right",
+          "down",
+          "right",
+          "down",
+          "right",
+          "down",
+          "right"
+        ]
+      },
+      {
+        "op": "touch",
+        "x": 1150,
+        "y": 750
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "playback": {
+    "description": "Open playback with every info page available: playback-info steps, then the playback button (waits up to 90 s for the LCD). Afterwards: POST /api/ai/playback {action: next|prev|info_next|info_prev|play|close} or MCP zr_playback.",
+    "steps": [
+      {
+        "op": "menu_item",
+        "tab": 3,
+        "item": 2
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "right",
+          "down",
+          "right",
+          "down",
+          "right",
+          "down",
+          "right",
+          "down",
+          "right"
+        ]
+      },
+      {
+        "op": "touch",
+        "x": 1150,
+        "y": 750
+      },
+      {
+        "op": "close"
+      },
+      {
+        "op": "playback",
+        "action": "open"
+      }
+    ]
+  },
+  "photo-manual": {
+    "description": "PHOTO: Photo shooting menu > Shooting mode options = Manual (factory Auto: the synthetic scene gives AE no feedback, Auto picks 8\" at ISO 12800). Manual starts at 1/250. Run in PHOTO mode (boot --mode photo or preset photo first).",
+    "steps": [
+      {
+        "op": "menu_item",
+        "tab": 0,
+        "item": 5
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "down",
+          "down",
+          "down",
+          "down"
+        ]
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "photo-raw-jpeg": {
+    "description": "PHOTO: Image quality = RAW + JPEG/HEIF fine* and RAW recording = Lossless compression (14-bit lossless NEF + fine* JPEG). Run in PHOTO mode (after photo-manual).",
+    "steps": [
+      {
+        "op": "menu_item",
+        "tab": 0,
+        "item": 8
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "menu_item",
+        "tab": 0,
+        "item": 10
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "right"
+        ]
+      },
+      {
+        "op": "top"
+      },
+      {
+        "op": "keys",
+        "keys": [
+          "center"
+        ]
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "photo-series": {
+    "description": "PHOTO: capture a series of photos in one boot (default count=5; override via POST /api/ai/preset {\"name\":\"photo-series\",\"count\":N} or POST /api/ai/photo-series {\"count\":N}), waiting for live view and new file(s) after each shot.",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "photo"
+      },
+      {
+        "op": "close"
+      },
+      {
+        "op": "photo_series",
+        "count": 5,
+        "hold": 0.3,
+        "wait_file": 90,
+        "gap": 1.5
+      }
+    ]
+  },
+  "sd-video": {
+    "description": "microSD (ZRUI_SD_CARD=1): Video recording menu > Destination = microSD card slot (H.265/H.264 MOV/MP4 go to slot 2). Needs the SD card model.",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 4
+      },
+      {
+        "op": "slot",
+        "slot": 2
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "sd-photo": {
+    "description": "microSD (ZRUI_SD_CARD=1): PHOTO mode, Photo shooting menu > Primary slot selection = microSD card slot. Needs the SD card model.",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "photo"
+      },
+      {
+        "op": "menu_item",
+        "tab": 0,
+        "item": 3
+      },
+      {
+        "op": "slot",
+        "slot": 2
+      },
+      {
+        "op": "close"
+      }
+    ]
+  },
+  "cfe-video": {
+    "description": "Video recording menu > Destination = CFexpress card slot (back from sd-video).",
+    "steps": [
+      {
+        "op": "mode",
+        "mode": "video"
+      },
+      {
+        "op": "menu_item",
+        "tab": 1,
+        "item": 4
+      },
+      {
+        "op": "slot",
+        "slot": 1
+      },
+      {
+        "op": "close"
+      }
+    ]
+  }
+}

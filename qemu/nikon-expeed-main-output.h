@@ -16,6 +16,7 @@ typedef struct WlMainSurface {
     unsigned width, height, storage_height, stride, table, table_row, source_format;
     uint64_t alias[2], physical[2], bytes[2], epoch;
     uint64_t capacity[2], stored[2];
+    uint64_t seq; /* commit order; epochs restart with a new live view */
 } WlMainSurface;
 
 /* Read-only bounded production evidence, retained when slots are recycled. */
@@ -34,9 +35,9 @@ typedef struct WlMainOutputState {
     uint32_t cache_crc;
     unsigned cache_w, cache_h, cache_storage_h, cache_stride, cache_format;
     unsigned source_w, source_h, source_white;
-    uint64_t cache_input_frame;
+    uint64_t cache_input_frame, cache_scene_epoch;
     uint64_t frames, bytes, rejects, blocked, cache_builds, acquisitions, releases;
-    uint64_t transport_frames, packet_builds;
+    uint64_t transport_frames, packet_builds, rebound_reads;
     const char *rejection;
 } WlMainOutputState;
 
@@ -138,7 +139,8 @@ static int video_main_prepare(NikonZ9State *s,const NikonRawPixels *pixels,uint6
     unsigned format=packed10?0x332:0x302;
     unsigned minrow=packed10?(width+2)/3*4:((width+3)&~3U);
     if (!pixels || !epoch || !width || !height || ((width|height)&1) ||
-        width>4096 || height>4096 || (stride&3) || stride<minrow ||
+        /* ZR records H.265 up to 5376x3024 (5.4K): a 4096 cap rejected every 5.4K frame. */
+        width>8192 || height>4320 || (stride&3) || stride<minrow ||
         stride>8192 || stride!=b[0x3c/4] ||
         (b[0xc/4]&0x10) || b[0x40/4]!=0x22 || b[0x48/4]!=0x22) {
         return main_reject(m,"unsupported main packed10 geometry or format");
@@ -220,12 +222,21 @@ static int video_main_prepare(NikonZ9State *s,const NikonRawPixels *pixels,uint6
     for (unsigned k=0;slot==WL_MAIN_SURFACES && k<WL_MAIN_SURFACES;k++) {
         if (!m->surface[k].epoch) { slot=k; }
     }
+    /* After a format change (e.g. H.265 4K REC, then R3D with a 1080p proxy)
+     * surfaces of the previous geometry can never be read by the new
+     * readers; recycle those first. Frame epochs restart with each live
+     * view, so age is the commit order, not the epoch. */
+    for (unsigned k=0;slot==WL_MAIN_SURFACES && k<WL_MAIN_SURFACES;k++) {
+        const WlMainSurface *old=&m->surface[k];
+        if (!old->leased && (old->width!=f.width || old->height!=f.height ||
+            old->stride!=f.stride || old->source_format!=f.source_format)) { slot=k; }
+    }
     if (slot==WL_MAIN_SURFACES) {
         uint64_t oldest=UINT64_MAX;
         for (unsigned k=0;k<WL_MAIN_SURFACES;k++) {
             const WlMainSurface *old=&m->surface[k];
-            if (!old->leased && old->epoch<oldest && !main_surface_named(s,old)) {
-                oldest=old->epoch;slot=k;
+            if (!old->leased && old->seq<oldest && !main_surface_named(s,old)) {
+                oldest=old->seq;slot=k;
             }
         }
     }
@@ -236,7 +247,11 @@ static int video_main_prepare(NikonZ9State *s,const NikonRawPixels *pixels,uint6
     uint64_t input_frame = !s->raw_temporal_input_model ? 0 :
         pixels==s->raw_pixels ? s->raw_temporal_input_frames :
         pixels==s->video_secondary_sensor_pixels ? s->video_secondary_sensor_input_frame : 0;
-    if (!m->cache || m->cache_input_frame!=input_frame || m->cache_source!=pixels || m->cache_crc!=s->video_raw_pixels_crc ||
+    uint64_t scene_epoch = pixels==s->raw_pixels ? s->zr_scene.epoch :
+        pixels==s->video_secondary_sensor_pixels ? s->video_secondary_sensor_scene_epoch :
+        s->video_raw_decoded_epoch;
+    if (!m->cache || m->cache_input_frame!=input_frame || m->cache_scene_epoch!=scene_epoch ||
+        m->cache_source!=pixels || m->cache_crc!=s->video_raw_pixels_crc ||
         m->cache_w!=width || m->cache_h!=height || m->cache_storage_h!=f.storage_height ||
         m->cache_stride!=stride || m->cache_format!=format ||
         m->source_w!=pixels->width || m->source_h!=pixels->height ||
@@ -272,6 +287,7 @@ static int video_main_prepare(NikonZ9State *s,const NikonRawPixels *pixels,uint6
         }
         g_free(m->cache);m->cache=packed;m->cache_crc=s->video_raw_pixels_crc;
         m->cache_source=pixels;m->cache_input_frame=input_frame;
+        m->cache_scene_epoch=scene_epoch;
         m->cache_w=width;m->cache_h=height;m->cache_storage_h=f.storage_height;
         m->cache_stride=stride;m->cache_format=format;
         m->source_w=pixels->width;m->source_h=pixels->height;
@@ -340,7 +356,7 @@ static bool video_main_commit(NikonZ9State *s,const WlMainPlan *plan)
         }
         if (replaced) { old->valid=false;old->epoch=0; }
     }
-    m->surface[plan->slot]=*f;m->surface[plan->slot].valid=true;
+    m->surface[plan->slot]=*f;m->surface[plan->slot].valid=true;m->surface[plan->slot].seq=m->frames+1;
     WlMainProduction *record=&m->history[m->frames%G_N_ELEMENTS(m->history)];
     *record=(WlMainProduction){.time_ns=qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
         .epoch=f->epoch,.physical={f->physical[0],f->physical[1]},
@@ -416,7 +432,13 @@ static int video_main_dma_snapshot(NikonZ9State *s,uint64_t source,uint64_t span
             }
         }
     }
-    if (matches!=1 || declarations!=1) { return declared ? -1 : 0; }
+    if (matches!=1 || declarations!=1) {
+        if (declared) {
+            fprintf(stderr,"Z9_MAIN_SNAPSHOT_FAIL source=%" PRIx64 " span=%" PRIx64 " matches=%u declarations=%u\n",
+                    source,span,matches,declarations);
+        }
+        return declared ? -1 : 0;
+    }
     const WlMainSurface *f=&s->video_main->surface[token-1];
     g_autofree uint8_t *decoded=NULL;
     if (!video_main_read(s,token,selected_plane,&decoded)) { return -1; }
@@ -442,17 +464,33 @@ static int video_main_reader_route(NikonZ9State *s,unsigned ybus,unsigned uvbus,
         uint64_t y=main_pointer(s,base+0x280+ro),uv=main_pointer(s,base+0x680+ro);
         if (y==UINT64_MAX || uv==UINT64_MAX || !y || !uv) { continue; }
         if ((uint32_t)y!=ybus || (uint32_t)uv!=uvbus) { continue; }
-        if (!yactive || !uvactive || sy!=sc) { return -1; }
+        if (!yactive || !uvactive || sy!=sc) {
+            fprintf(stderr,"Z9_MAIN_READER_FAIL active y=%d uv=%d sy=%u sc=%u\n",yactive,uvactive,sy,sc);
+            return -1;
+        }
         unsigned yh=main_register(s,base+0x244),uh=main_register(s,base+0x644);
         unsigned stored=yh>>16;
-        if ((yh&0xffff)!=width || (uh&0xffff)!=width || stored<height ||
-            stored-height>64 || (stored&1) || (uh>>16)!=stored/2) { return -1; }
+        /* 5.4K (5376x3024): the encoder reader is programmed per stripe and
+         * declares 1536 rows (two stripes cover the frame); full-height
+         * readers declare the frame plus at most 64 padding rows. */
+        bool striped=stored<height && stored*2>=height && stored>=height/2;
+        if ((yh&0xffff)!=width || (uh&0xffff)!=width || (stored<height && !striped) ||
+            (!striped && stored-height>64) || (stored&1) || (uh>>16)!=stored/2) {
+            fprintf(stderr,"Z9_MAIN_READER_FAIL geometry yh=%x uh=%x width=%u height=%u\n",yh,uh,width,height);
+            return -1;
+        }
         for (unsigned plane=0;plane<2;plane++) {
             uint32_t pb=base+plane*0x400;
+            /* striped reader: 0x218 reserves both stripes, 0x220 is not a row pitch */
             if (main_register(s,pb+0x200)!=(format==0x332?9:0) ||
-                main_register(s,pb+0x21c)!=sy || main_register(s,pb+0x220)!=sy ||
-                main_register(s,pb+0x218)!=(uint64_t)sy*stored/(plane?2:1) ||
-                !raw_pipeline_address(s,main_pointer(s,pb+0x2a0+ro),1,&physical[plane])) { return -1; }
+                main_register(s,pb+0x21c)!=sy || (!striped && main_register(s,pb+0x220)!=sy) ||
+                main_register(s,pb+0x218)!=(uint64_t)sy*stored*(striped?2:1)/(plane?2:1) ||
+                !raw_pipeline_address(s,main_pointer(s,pb+0x2a0+ro),1,&physical[plane])) {
+                fprintf(stderr,"Z9_MAIN_READER_FAIL plane=%u fmt=%x sy=%u r21c=%x r220=%x r218=%x stored=%u\n",plane,
+                        main_register(s,pb+0x200),sy,main_register(s,pb+0x21c),main_register(s,pb+0x220),
+                        main_register(s,pb+0x218),stored);
+                return -1;
+            }
         }
         matches++;
     }
@@ -514,6 +552,47 @@ static int video_main_resolve(NikonZ9State *s,unsigned ybus,unsigned uvbus,
             physical[0]=f->physical[0];physical[1]=f->physical[1];*token=k+1;matches++;
         }
     }
+    /* Rebound producer row (R3D proxy ring after a live-view restart, e.g.
+     * an EI change during REC): the firmware may rebind an output alias row
+     * to another physical buffer before the encoder reads that alias. The
+     * encoder then reads through the current binding, as the dma_snapshot
+     * reader already does: the alias row's present physical pair. Accept an
+     * actually produced (possibly already retired) surface at exactly that
+     * physical pair; never synthesize data for an unproduced backing. Only
+     * reached where resolution would otherwise fail. */
+    if (!matches && !reader && m) {
+        unsigned candidates=0,found=0;
+        for (unsigned k=0;k<G_N_ELEMENTS(main_output_table_bases);k++) {
+            uint32_t base=main_output_table_bases[k];
+            if (!(main_register(s,base)&1) || !(main_register(s,base+0x400)&1)) { continue; }
+            for (unsigned r=0;r<8;r++) {
+                unsigned ro=main_row_offset(r);
+                uint64_t bound[2];
+                if ((uint32_t)main_pointer(s,base+0x280+ro)!=ybus ||
+                    (uint32_t)main_pointer(s,base+0x680+ro)!=uvbus ||
+                    !raw_pipeline_address(s,main_pointer(s,base+0x2a0+ro),1,&bound[0]) ||
+                    !raw_pipeline_address(s,main_pointer(s,base+0x6a0+ro),1,&bound[1])) { continue; }
+                candidates++;
+                for (unsigned n=0;n<WL_MAIN_SURFACES;n++) {
+                    const WlMainSurface *f=&m->surface[n];
+                    unsigned typed_mask=((format>>3)&3) ? 0x3f : 0x1f;
+                    if (!f->epoch || f->leased || f->physical[0]!=bound[0] || f->physical[1]!=bound[1] ||
+                        (f->source_format&typed_mask)!=(format&typed_mask) ||
+                        f->width!=width || f->width!=visible_width || f->height!=visible_height ||
+                        height<f->height || height>f->storage_height ||
+                        sy!=f->stride || sc!=f->stride ||
+                        main_register(s,base+0x218)!=f->bytes[0] || main_register(s,base+0x618)!=f->bytes[1] ||
+                        main_register(s,base+0x21c)!=f->stride || main_register(s,base+0x200)!=(format==0x332?9:0)) { continue; }
+                    physical[0]=f->physical[0];physical[1]=f->physical[1];*token=n+1;found++;
+                }
+            }
+        }
+        if (candidates==1 && found==1) { matches=1;m->rebound_reads++; }
+    }
+    if (matches!=1 && declared) {
+        fprintf(stderr,"Z9_MAIN_RESOLVE_FAIL matches=%u reader=%d ybus=%x uvbus=%x %ux%u vis %ux%u sy=%u sc=%u fmt=%x\n",
+                matches,reader,ybus,uvbus,width,height,visible_width,visible_height,sy,sc,format);
+    }
     return matches==1 ? 1 : declared ? -1 : 0;
 }
 
@@ -526,7 +605,14 @@ static void video_main_release(NikonZ9State *s,unsigned token)
 {
     if (token && s->video_main && s->video_main->surface[token-1].leased) {
         s->video_main->surface[token-1].leased=false;
-        s->video_main->surface[token-1].valid=false;s->video_main->releases++;
+        /* Item 9 (zr-extended-shutter-model): in extended shutter (>1/fps, e.g. 1/4 s),
+         * the firmware duplicates frames by re-submitting the same physical surface
+         * to Wave5 multiple times before the next sensor readout overwrites it.
+         * Keep valid=true while the surface bytes remain intact in guest RAM. */
+        if (!s->zr_extended_shutter_model) {
+            s->video_main->surface[token-1].valid=false;
+        }
+        s->video_main->releases++;
     }
 }
 
@@ -550,10 +636,10 @@ static char *get_video_main_state(Object *obj,Error **errp)
     g_string_append_printf(out,"{\"enabled\":%s,\"frames\":%"PRIu64",\"bytes\":%"PRIu64
         ",\"rejects\":%"PRIu64",\"blocked\":%"PRIu64",\"cache_builds\":%"PRIu64
         ",\"acquisitions\":%"PRIu64",\"releases\":%"PRIu64
-        ",\"transport_frames\":%"PRIu64",\"packet_builds\":%"PRIu64",\"valid_words\":[%u,%u],"
+        ",\"transport_frames\":%"PRIu64",\"packet_builds\":%"PRIu64",\"rebound_reads\":%"PRIu64",\"valid_words\":[%u,%u],"
         "\"fresh_words\":[%u,%u],\"rejection\":\"%s\",\"surfaces\":[",
         s->video_main_model?"true":"false",m->frames,m->bytes,m->rejects,m->blocked,
-        m->cache_builds,m->acquisitions,m->releases,m->transport_frames,m->packet_builds,
+        m->cache_builds,m->acquisitions,m->releases,m->transport_frames,m->packet_builds,m->rebound_reads,
         s->video_main_valid[0],s->video_main_valid[1],
         s->video_main_written[0],s->video_main_written[1],m->rejection?m->rejection:"");
     for (unsigned k=0;k<WL_MAIN_SURFACES;k++) {

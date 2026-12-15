@@ -1,126 +1,131 @@
-# WonderLantern ZR QEMU
+<div align="center">
 
-**2026-10-23: shared441 development source update.** See [current changes, whole-workflow evidence and limitations](docs/shared441.md) for 1/1000 bursts, ZR Main10/R3D, the receiver fix and the still-failing pre-release path. This portable rebuild does not inherit older camera qualifications. Bring your own firmware; original ISP/DSP/codec algorithms remain unimplemented.
+# zr-gui
 
-## Historical shared221 and earlier usage/qualification
+**The Nikon ZR in a window on your Mac: an emulated camera body you can press, focus and record with.**
 
+[What it is](#what-it-is) · [Added features](#added-on-top-of-z63ui) · [Known limits](#known-bugs-and-limits) · [What you need](#what-you-need) · [Build and run](#build-and-run) · [Credits](#credits)
 
-[Historical shared221 ZR recording qualification / 旧版录制验收](docs/recording-qualification221.json)
+<img src="docs/images/live-view.png" width="820" alt="zr-gui showing the Nikon ZR live view">
 
-[中文](README.zh-CN.md) · [Results and limitations](docs/shared221.md) · [Local inputs](docs/zr-inputs.md) · [Build](docs/build.md) · [Rights and licenses](NOTICE.md)
+</div>
 
-Experimental **Nikon ZR C1.11** emulation on QEMU10.2.4, sharing the EXPEED7
-device implementation with [WonderLantern Z9](https://github.com/WonderLantern/z9-qemu).
-Original ARM menus, the shooting HUD, landscape LCD, shutter contacts and
-file writing run from user-supplied firmware. Research and learning only;
-Nikon/RED do not sponsor or endorse this project.
+> [!IMPORTANT]
+> **No camera firmware is included, and none can be requested here.** You supply your own decrypted ZR C2.00 firmware and a memory image of your own camera. Without them you can build the emulator and run its tests, but the camera does not start.
 
-**Bring your own compatible firmware and resources.** This repository contains
-authored/open-source code, licenses, profiles and documentation. It supplies
-no firmware, decrypted proprietary program, ROM/calibration/font/icon payload,
-SDK, source photograph or recorded movie. MAIN alone is currently insufficient:
-the native profile also needs the user's fingerprinted captured resources.
-Read [exact local input requirements](docs/zr-inputs.md) before building a
-native camera workflow. Missing inputs fail explicitly.
+## What it is
 
-## Historical shared221 recording results
+zr-gui is a **port of [z63ui](https://github.com/WonderLantern/z63-qemu/tree/main/z63ui)**, WonderLantern's desktop front end for the emulated Z6III, to the Nikon ZR. It runs on the ZR machine of [zr-qemu](https://github.com/WonderLantern/zr-qemu), which this repository contains together with the changes needed for firmware C2.00.
 
-| Format, original C1.11 application | First clip | Second clip |
-| --- | --- | --- |
-|4K HEVC Main10,29.97fps|909frames /30.3303s|909frames /30.3303s|
-|6K R3D NE,59.94fps|1803frames /30.08005s|1806frames /30.13010s|
+The original ARM firmware runs unmodified. Menus, the shooting display and the recorded files come from it. zr-gui draws the camera body around it, feeds the sensor, lens, microphone, battery and cards, and passes on your key presses.
 
-The same local shared221 build passed two START/STOP pairs and two fresh
-MENU/live-view returns for each format. All1818Main10 frames,3609RAW packets
-and3609AVC proxy frames were checked. Independent RED rendered first/middle/last
-of both original R3D containers. The input picture is static: duplicate RAW
-frames reuse one independently decoded full frame only after complete byte
-identity. Public-package native regression is reported separately in the
-source snapshot; a build or START callback alone never qualifies recording.
+### Much more responsive than plain zr-qemu
 
-**Arithmetic remains functional.** HE is authored forward coding plus a pinned
-public LibRaw inverse; HEVC/AVC use x265/x264; ISP/JPEG use functional host
-implementations. Original Nikon ISP/DSP/codec algorithms are not executed or
-qualified. R3D dark/color clipping is uncalibrated. The shared221 Main10 source
-has8bit-effective precision even though the actual HEVC syntax is10bit.
-See [complete scopes, tests and remaining work](docs/shared221.md).
+zr-qemu drives the firmware through scripts, debugger stops and recorded profiles. It is built to check one prepared workflow. In zr-gui the camera runs freely and the picture is live, so you can simply use it:
 
-## Build
+- Nothing stops the processor any more. Sensor, lens, microphone and body controls are part of the emulated machine.
+- When the firmware only waits for its own timers, the emulator jumps ahead instead of waiting too. Live view is ready in about 8 seconds instead of 24, the first menu opens in about 1.4 seconds instead of 5, and moving in the menu takes about 0.2 seconds.
+- The camera screen is drawn about 14 to 16 times a second in live view, and only changed pictures go to the window.
 
-Use Linux, Python3.12+, C/C++17, GDB and a Linux build filesystem. On this
-Windows research host select `ubuntu-noble-nikon` explicitly; the coursework
-`ubuntu-noble` distribution is excluded. Keep runtime output outside tracked
-source. Standard two-clip R3D output needs about28GB plus evidence/headroom;
-plan at least40GiB free, or install/use the optional lossless card storage.
+Measured on an M3 Max. The emulator is still slower than a real camera, see [known limits](#known-bugs-and-limits).
+
+It is meant for research and learning. It does not talk to a real camera, and it has no tools for changing or installing firmware.
+
+## Added on top of z63ui
+
+**Camera and window**
+- Nikon ZR body, drawn in CSS, with all its buttons, dials, two-stage shutter, zoom rocker and touch screen
+- Small native macOS app (Cocoa and WebKit) instead of Go, Bun and MyGo. It also runs in a browser.
+- Simple main panel. Everything technical is in Developer tools.
+- Setups: one click sets the camera to R3D 6K, N-RAW, H.265 or RAW + JPEG
+- Camera settings can be saved and come back after power off
+- List of running cameras, with a button to stop them
+
+**What the camera sees and hears**
+- Scenes: mountains, colour bars, grey wedge, motion, faces, or your own photo, clip or image sequence
+- Autofocus lens with a focus ring and an A/M switch, phase-detect AF and face detection input
+- Microphone simulator with speech, tone, noise, sweep and clipping, and a live level meter
+- Battery level, CFexpress and microSD cards
+
+**Recording and playback**
+- R3D NE, N-RAW and H.265 with proxy files, and JPEG + NEF photos, written to a virtual card by the firmware
+- Playback of clips and photos on the camera screen, including its info pages
+- List of recorded clips with their frame counts, sizes and timecode
+
+**Automation**
+- HTTP API, control socket and an [MCP server](docs/development.md#mcp), so a script or an AI assistant can press keys, read the menu position and take screenshots
+
+<table>
+<tr>
+<td><img src="docs/images/menu.png" alt="Video recording menu"></td>
+<td><img src="docs/images/recording.png" alt="Recording R3D"></td>
+</tr>
+<tr>
+<td align="center">The firmware's own menus</td>
+<td align="center">Recording R3D NE</td>
+</tr>
+</table>
+
+## Known bugs and limits
+
+The most important ones. The full list is in [docs/known-issues.md](docs/known-issues.md).
+
+- Only **Nikon ZR firmware C2.00**. No other version and no other camera.
+- Developed and tested only on a Mac with Apple silicon. The GUI does not run on Windows or Linux.
+- Slower than a real camera. About 15 seconds of recording give a 4 second clip.
+- Image processing, RAW and video encoding are working replacements, not Nikon's algorithms. **Do not judge image quality, exposure, noise or autofocus accuracy from it.**
+- The sound in the proxy files is a test tone. ProRes is not recorded.
+- H.265 recording sometimes stops or crashes the firmware on a busy Mac.
+- The camera cannot wake from standby. Use Restart.
+- Nothing was verified against real hardware. A result here is no proof that a camera behaves the same.
+
+## What you need
+
+- Mac with Apple silicon, macOS 13 or newer, Xcode command line tools and [Homebrew](https://brew.sh)
+- 5 GB of disk space for the build, and more for recordings
+- Your own firmware files, see [docs/firmware-files.md](docs/firmware-files.md):
+  - the decrypted MAIN image of ZR firmware C2.00
+  - a 256 MiB memory image of your own ZR on C2.00
+
+## Build and run
 
 ```sh
-git clone https://github.com/WonderLantern/zr-qemu.git
-cd zr-qemu
-sudo apt-get install build-essential ninja-build patch pkg-config python3-venv \
-    libglib2.0-dev libpixman-1-dev zlib1g-dev libfdt-dev libjpeg-dev \
-    libx265-dev libx264-dev exfatprogs
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
-python tools/build.py --work-dir "$HOME/wonderlantern-zr-build" --jobs 2
+brew install python@3.12 ninja meson pkgconf glib pixman dtc jpeg-turbo x264 x265 ffmpeg
+
+# 1. emulator (downloads the original QEMU 10.2.4 source)
+python3.12 tools/build.py --jobs 8
+
+# 2. your firmware, stays in the ignored folder firmware/
+python3.12 tools/prepare_firmware.py --main /path/to/main-c200.bin --dump /path/to/memory.bin
+
+# 3. the app
+sh zrui/macos/build.sh
+open zrui/build/ZR.app
 ```
 
-The builder checks the original upstream archive and every declared overlay,
-builds the functional C++ codec archive and links it into both board identities.
-It does not fetch camera firmware or a vendor SDK. The public inverse retains
-its LGPL version2.1/CDDL notices, dated changes and pinned-source receipts.
+Or in a browser: `zrui/run.sh --open`
 
-## Supply CMOS input and run
+The camera starts in PHOTO and switches itself to VIDEO after about half a minute. Then press <kbd>R</kbd> to record, <kbd>M</kbd> for the menu and <kbd>H</kbd> to focus. All keys are under More › Keyboard shortcuts.
 
-The synthetic source is local `NZ9RAW1` RGGB/u16. Its14bit/full-frame convention
-is not a measured CMOS wire protocol. To derive Bayer from your own photograph:
+Cards, recordings and logs are in `/tmp/zr-gui`. They may contain parts of the firmware, so keep them private.
 
-```sh
-python tools/make_cmos.py --width 6016 --height 4016 --bits 14 \
-    --image /absolute/path/to/your-image.jpg --output .local/zr-14bit.raw
-python tools/run_zr.py --firmware /absolute/path/to/zr-main-payload.bin \
-    --resources /absolute/path/to/your-compatible/captures \
-    --raw .local/zr-14bit.raw --output "$HOME/zr-runs/preview-001" --profile preview
-```
+## Documentation
 
-Use a fresh `--output` directory every time. Profiles save original LCD images,
-input-consumption receipts and a private virtual card; run output may contain
-proprietary data and must stay local. This launcher is scripted; a ZR browser
-controller is not yet provided. English is an explicitly recorded cached
-preference and orientation defaults to landscape.
+- [Firmware files](docs/firmware-files.md)
+- [Known issues](docs/known-issues.md)
+- [Options, API, MCP and tests](docs/development.md)
+- [Rights and licenses](NOTICE.md)
 
-For recording, change to `--profile main10` or `--profile r3d` and a fresh output.
-Each profile selects VIDEO, performs two complete30-second recordings, then
-two menus and fresh returns. HALF focuses; held HALF+FULL starts, a later FULL
-stops. The camera firmware renders ISO/shutter and its own graphics.
-`video-recording-live.json` reports current encoded pictures; boundary snapshots
-and quiet card writes can be stale/buffered. Let the complete workflow finish.
+## Credits
 
-Optional `--deduplicated-card` uses lossless SQLite4KiB page sharing on a private
-FUSE file, keeping actual guest-written bytes. Install your distribution's
-libfuse2 and Python fusepy first. Keep the initial image/database/service receipt
-together for later remount; [storage details](docs/shared221.md#storage-and-progress-lessons)
-explain limitations. This never opens a physical SD/CFexpress card.
+Made by **kaconAh**, co-authored by **Claude** (Anthropic), **Antigravity** (Google) and **Codex** (OpenAI). It stands on the work of others. Thank you:
 
-`--profile photo` retains the experimental repeated-photo path;
-`--audit` currently audits photos only. Full held-burst recovery remains open.
-After a recording exits, read the actual `private_virtual_card.path` in
-`result.json`. Export original files with the exFAT helpers, then independently
-decode the entire movie. The inherited Z9-only `tools/export_card.py` expects
-one NEF and is not a movie auditor. R3D needs a compatible independent decoder
-such as a licensed installed RED/Resolve implementation. No such decoder is
-redistributed here. See [verification](docs/shared221.md).
+- **[WonderLantern](https://github.com/WonderLantern)** for z63ui, which this app is a port of, for zr-qemu and z9-qemu, the emulated EXPEED 7 camera itself, and for [Fenestra](https://github.com/WonderLantern/Fenestra)
+- **[RdWing](https://github.com/RdWing)** for the lossless RAW encoder from z8-qemu, and for z63patch
+- **[QEMU](https://www.qemu.org)**, **[LibRaw](https://www.libraw.org)** and Dmitri Sotnikov (N-RAW decoding), **x264** and **x265**
 
-## Reuse and limitations
+## License
 
-Both repositories contain the same board/header sources and codec archive.
-ZR is a small QOM subclass; its native control/observer profiles remain
-fingerprinted to C1.11. Z9 addresses are not ZR aliases, and C1.10 recording
-is not qualified by C1.11 evidence. Original algorithms, calibrated AE/AF/PDAF,
-physical SD/CFE identity, pre-capture, complete burst recovery and indefinite
-stability remain open. Detailed NeuPro documentation is missing; local neural
-reproduction is inconclusive. Z7 stays frozen.
+The emulator and tools are GPL-2.0-or-later, see [COPYING](COPYING) and [NOTICE.md](NOTICE.md) for parts with other terms.
 
-Run `bash tests/run.sh` for firmware-free tests and pixel checks. The two-model
-option/service checks use stopped authored CPUs, never original camera
-instructions. Read CONTRIBUTING.md before sharing any research output.
+This project is not affiliated with, sponsored or endorsed by Nikon or RED. Nikon, ZR, N-RAW, R3D and REDCODE are trademarks of their owners.

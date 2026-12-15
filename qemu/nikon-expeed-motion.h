@@ -33,6 +33,7 @@ typedef struct WlMotionJob {
     bool scheduled, ready, rx;
     WlMotionHistory history[2];
     WlMovingWork moving;
+    uint64_t tracker_requests;
     uint64_t requests, completed, replies, acks, cancelled, bytes_read, bytes_written;
     uint32_t input_crc, result_crc, features, tracks, inliers, reject;
     int32_t dx, dy;

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 
 HERE=Path(__file__).resolve().parents[1]
 
@@ -13,15 +14,43 @@ def sha(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def running_qemu_conflict(binary):
+    """Return True if the exact built binary is currently executing.
+
+    Guards against clobbering a running qemu-system-aarch64 while it is
+    rebuilt. Linux exposes the mapping via /proc; macOS has no /proc, so a
+    running executable is detected with lsof against the resolved path (an
+    executing binary keeps its text file open). Other platforms degrade to a
+    graceful no-op.
+    """
+    if not binary.exists():
+        return False
+    target=binary.resolve()
+    if sys.platform.startswith('linux'):
+        for p in Path('/proc').glob('[0-9]*/exe'):
+            try:
+                if p.resolve()==target:
+                    return True
+            except (FileNotFoundError,ProcessLookupError,PermissionError):
+                pass
+        return False
+    if sys.platform=='darwin':
+        try:
+            out=subprocess.run(['lsof','-t','--',str(target)],
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+        except (FileNotFoundError,OSError):
+            return False
+        return bool(out.stdout.strip())
+    return False
+
+
 def build(work_root):
-    if os.name=='nt' or os.environ.get('WSL_DISTRO_NAME')=='ubuntu-noble':
+    if os.name=='nt':
         raise ValueError('Use Linux or the explicitly authorized Nikon distribution')
     WORK=Path(work_root).resolve()
     binary=WORK/'build/qemu-system-aarch64'
-    for p in Path('/proc').glob('[0-9]*/exe'):
-        try:
-            if p.resolve()==binary:raise RuntimeError('Stop this build\'s QEMU before rebuilding')
-        except (FileNotFoundError,ProcessLookupError,PermissionError):pass
+    if running_qemu_conflict(binary):
+        raise RuntimeError('Stop this build\'s QEMU before rebuilding')
     source=HERE/'qemu';public=source/'nikon-he-public'
     receipt=json.loads((public/'runtime-source-receipt.json').read_text())
     for name,digest in receipt['files'].items():

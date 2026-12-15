@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import urllib.request
 
@@ -22,13 +23,11 @@ def digest(path):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--work-dir',type=Path,default=ROOT/'.build')
+    p.add_argument('--work-dir',type=Path,default=ROOT/'.local/build')
     p.add_argument('--archive',type=Path,help='Optional pre-downloaded original upstream tarball')
     p.add_argument('--jobs',type=int,default=4)
     a = p.parse_args()
-    if os.name == 'nt': p.error('Build in Linux or an explicitly selected WSL distribution')
-    if os.environ.get('WSL_DISTRO_NAME') == 'ubuntu-noble':
-        p.error('This coursework distribution is excluded; use ubuntu-noble-nikon')
+    if os.name == 'nt': p.error('Windows is not supported')
     if not 1 <= a.jobs <= 64: p.error('--jobs must be 1..64')
     work = a.work_dir.resolve()
     work.mkdir(parents=True,exist_ok=True)
@@ -53,11 +52,11 @@ def main():
         marker.write_text(SHA256+'\n')
     from build_he_codec import build as build_he_codec
     he_codec=build_he_codec(work)
-    subprocess.run(['python3','-B',str(ROOT/'qemu/prepare_source.py'),str(source),'--he-library',he_codec['library']],check=True)
+    subprocess.run([sys.executable,'-B',str(ROOT/'qemu/prepare_source.py'),str(source),'--he-library',he_codec['library']],check=True)
     build = work/'build'
     build.mkdir(exist_ok=True)
-    options = ['--target-list=aarch64-softmmu','--without-default-devices','--disable-docs','--disable-tools','--disable-user','--disable-werror','--disable-gtk','--disable-sdl','--disable-vnc','--disable-opengl','--disable-guest-agent','--disable-slirp','--disable-rust','--disable-debug-info']
-    if not (build/'build.ninja').exists(): subprocess.run([str(source/'configure'),*options],cwd=build,check=True)
+    options = ['--target-list=aarch64-softmmu','--without-default-devices','--disable-docs','--disable-tools','--disable-user','--disable-werror','--disable-gtk','--disable-sdl','--disable-vnc','--disable-opengl','--disable-guest-agent','--disable-slirp','--disable-rust','--disable-debug-info','--disable-cocoa']
+    if not (build/'build.ninja').exists(): subprocess.run([str(source/'configure'),'--python='+sys.executable,*options],cwd=build,check=True)
     subprocess.run(['ninja','-j',str(a.jobs),'qemu-system-aarch64'],cwd=build,check=True)
     binary = build/'qemu-system-aarch64'
     manifest = dict(qemu_version=VERSION,upstream_archive_sha256=SHA256,binary=str(binary),binary_sha256=digest(binary),sources={name:digest(ROOT/name) for name in SOURCES},configure=options,he_codec_dependency=he_codec,

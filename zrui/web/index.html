@@ -1,0 +1,404 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>zr-gui</title>
+    <link rel="stylesheet" href="/style.css" />
+    <link rel="stylesheet" href="/camera.css" />
+  </head>
+  <body>
+    <header class="bar">
+      <div class="brand"><h1>zr-gui</h1></div>
+      <div class="state">
+        <span id="pill" class="pill off"><i></i><b id="state">Off</b></span>
+        <span id="detail" class="detail"></span>
+      </div>
+      <div class="actions">
+        <button id="recoverLens" class="act" hidden title="Start again with a manual lens">Restart without autofocus</button>
+        <button id="power" class="act primary">Power on</button>
+        <button id="restart" class="act">Restart</button>
+        <button id="shot" class="act">Screenshot</button>
+        <div class="menu-wrap">
+          <button id="moreBtn" class="act" aria-haspopup="menu" aria-expanded="false" aria-controls="moreMenu">More</button>
+          <div id="moreMenu" class="menu" role="menu" hidden>
+            <button role="menuitem" id="pause">Pause</button>
+            <button role="menuitem" id="zoomBtn">Actual size<kbd>Z</kbd></button>
+            <button role="menuitem" id="keysBtn">Keyboard shortcuts</button>
+            <button role="menuitem" id="instBtn">Running cameras</button>
+            <button role="menuitemcheckbox" id="dockToggle" aria-checked="false">Developer tools<kbd>D</kbd></button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <main class="stage">
+      <!-- MAIN STAGE: Authentic Rear View of the ZR Body (matching real rear photo) -->
+      <section class="body-wrap" id="bodyWrap">
+        <div class="zr-rig">
+          <!-- Top-edge protrusions visible from the rear (Hot shoe + buttons 3/2/1 + Shutter/Zoom collar) -->
+          <div class="zr-top-silhouette">
+            <div class="sil-left">
+              <div class="sil-hotshoe">
+                <div class="sil-shoe-rail"></div>
+              </div>
+            </div>
+            <div class="sil-right">
+              <button class="sil-cap" data-key="fn3" title="DISP (3)"></button>
+              <button class="sil-cap" data-key="exp-mode" title="MODE (2)"></button>
+              <button class="sil-cap" data-key="fn2" title="Exposure compensation (1)"></button>
+              <div class="sil-shutter-assembly">
+                <button class="sil-shutter-cap" id="rearTopShutter" title="Shutter (Space). Shift-click: half press. Right-click: record"></button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Main boxy EVF-less rear chassis -->
+          <div class="zr-chassis">
+            <!-- Left 3-segment vari-angle hinge column -->
+            <div class="zr-hinge">
+              <div class="hinge-seg top"></div>
+              <div class="hinge-seg mid"></div>
+              <div class="hinge-seg bot"></div>
+            </div>
+
+            <!-- Center column: top sloped bevel  + 4.0" 16:10 Monitor -->
+            <div class="zr-center-col">
+              <div class="zr-rear-top-bevel">
+                <div class="bevel-finger-slot"></div>
+              </div>
+
+              <div class="zr-monitor-housing">
+                <div class="zr-monitor-glass">
+                  <div class="zr-tally" id="tallyLed"></div>
+                  <div class="zr-lcd-viewport">
+                    <canvas id="lcd" width="1280" height="800"></canvas>
+                    <div class="lcd-glare"></div>
+                    <div id="lcdOverlay" class="lcd-overlay">Starting…</div>
+                  </div>
+                  <div class="monitor-chin"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Authentic ZR Right Side: Top Rear Dial -> Honeycomb Thumb Grip -> 3 Vertical Buttons + LED -->
+            <div class="zr-right-col">
+              <!-- Top-right recessed knurled Rear Main Command Dial -->
+              <div class="rear-dial-housing">
+                <div class="rear-dial-slot" id="rearMainDial" title="Main dial, scroll to turn ([ ])">
+                  <button class="knurl-step" data-dial="0" data-delta="-1" aria-label="Main dial left">‹</button>
+                  <div class="knurl-wheel"></div>
+                  <button class="knurl-step" data-dial="0" data-delta="1" aria-label="Main dial right">›</button>
+                </div>
+              </div>
+
+              <!-- Upper-right Honeycomb Dimpled Rubber Thumb Pad (empty of buttons, wrapping down the right edge) -->
+              <div class="zr-grip-zone">
+                <div class="zr-honeycomb-upper">
+                  <div class="red-grip-slash"></div>
+                </div>
+
+                <!-- Lower-right recessed control well + continuous right-edge honeycomb grip lip -->
+                <div class="zr-lower-right">
+                  <div class="zr-three-btn-stack">
+                    <!-- 1. Cross-hatched circular 5-way AF Joystick / Sub-selector -->
+                    <div class="zr-joystick" aria-label="5-way AF Sub-selector / Joystick">
+                      <button class="joy-dir up" data-key="up" title="Up (↑)">▲</button>
+                      <button class="joy-dir left" data-key="left" title="Left (←)">◀</button>
+                      <button class="joy-hat" data-key="center" title="OK (Enter)"></button>
+                      <button class="joy-dir right" data-key="right" title="Right (→)">▶</button>
+                      <button class="joy-dir down" data-key="down" title="Down (↓)">▼</button>
+                    </div>
+
+                    <!-- 2. ≡ Button (MENU) -->
+                    <button class="zr-round-btn menu-bars-btn" id="menuBarsBtn" title="Menu (M)">
+                      <span class="bars-icon"><i></i><i></i><i></i></span>
+                    </button>
+
+                    <!-- 3. Playback [▶] Button -->
+                    <button class="zr-round-btn play-btn" data-key="play" title="Playback (P)">
+                      <span class="play-box">▶</span>
+                    </button>
+
+                    <!-- 4. Card Access LED -->
+                    <span class="card-led" id="cardLed"></span>
+                  </div>
+
+                  <div class="zr-honeycomb-lip"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT SIDEBAR: Authentic ZR Top Plate (with front mount + Sub-Command Dial!) + Console -->
+      <aside class="side">
+        <section class="panel top-panel">
+          <h2>Camera</h2>
+
+          <div class="zr-topplate-wrap">
+            <!-- Protruding front Z-Mount flange at top-left (matching top photo) -->
+            <div class="tp-lens-mount">
+              <div class="tp-mount-silver"></div>
+              <div class="tp-mount-body"><span class="tp-mount-dot"></span></div>
+            </div>
+
+            <div class="zr-topplate">
+              <!-- Far-left strap slot -->
+              <div class="tp-strap-slot"></div>
+
+              <!-- Left deck: focal mark + Power button + Z CINEMA -->
+              <div class="tp-left-col">
+                <div class="tp-tally-front"></div>
+                <span class="tp-focal">⊖</span>
+                <button class="tp-power-btn" id="topPowerBtn" title="Power">⏻</button>
+                <span class="tp-zcinema">Z CINEMA</span>
+              </div>
+
+              <!-- Center Hot Shoe flanked by L / R stereo mic grilles -->
+              <div class="tp-shoe-col">
+                <div class="tp-mic-grille"></div>
+                <div class="tp-shoe">
+                  <div class="tp-shoe-inner">
+                    <i></i><i></i><i></i><i></i>
+                  </div>
+                </div>
+                <div class="tp-mic-grille"></div>
+              </div>
+
+              <!-- Right deck: PHOTO/VIDEO slider + 3 / 2 / 1 oval buttons + Shutter/REC/Zoom + Sub-Dial + ZR mark -->
+              <div class="tp-right-col">
+                <div class="tp-upper-right">
+                  <!-- PHOTO [orange-red slider] VIDEO -->
+                  <div class="tp-pv-group" title="Photo / video (V)">
+                    <span class="pv-lbl" data-pv="photo">PHOTO</span>
+                    <button type="button" class="pv-slider" id="pvSlider" data-mode="photo" aria-label="Toggle Photo/Video">
+                      <span class="pv-red-slot"></span>
+                      <span class="pv-knob"></span>
+                    </button>
+                    <span class="pv-lbl" data-pv="video">VIDEO</span>
+                  </div>
+
+                  <!-- Coaxial Zoom Lever (- / +) + Red-ringed Shutter / REC Button -->
+                  <div class="tp-shutter-pod">
+                    <button class="zoom-sign minus" id="zoomW" data-lever="W" title="Zoom out, hold (W)">−</button>
+                    <div class="tp-zoom-ring">
+                      <button class="tp-rec-shutter" id="shutterBtn" title="Shutter (Space). Shift-click: half press. Right-click: record">
+                        <span class="rec-crimson-ring"></span>
+                      </button>
+                      <div class="tp-zoom-lever-tab"></div>
+                    </div>
+                    <button class="zoom-sign plus" id="zoomT" data-lever="T" title="Zoom in, hold (T)">+</button>
+                  </div>
+                </div>
+
+                <!-- Exact 3 Oval Buttons: 3 (DISP), 2 (MODE), 1 (+/-) + ZR logo + Sub-Dial -->
+                <div class="tp-lower-right">
+                  <div class="tp-three-pills">
+                    <div class="pill-item">
+                      <small>DISP</small>
+                      <button class="tp-oval-btn" data-key="fn3" title="DISP (3)">3</button>
+                    </div>
+                    <div class="pill-item">
+                      <small>MODE</small>
+                      <button class="tp-oval-btn" data-key="exp-mode" title="MODE (2)">2</button>
+                    </div>
+                    <div class="pill-item">
+                      <small>+/−</small>
+                      <button class="tp-oval-btn" data-key="fn2" title="Exposure compensation (1)">1</button>
+                    </div>
+                  </div>
+
+                  <div class="tp-dial-and-logo">
+                    <div class="tp-zr-mark"><i>Z</i><b>R</b></div>
+                    <div class="tp-subdial" id="frontSubDial" title="Sub dial, scroll to turn (, .)">
+                      <button class="knurl-step" data-dial="1" data-delta="-1">‹</button>
+                      <div class="knurl-wheel sm"></div>
+                      <button class="knurl-step" data-dial="1" data-delta="1">›</button>
+                    </div>
+                  </div>
+                </div>
+
+              </div>
+
+              <!-- Far-right strap slot -->
+              <div class="tp-strap-slot"></div>
+            </div>
+          </div>
+
+          <div class="quick">
+            <button class="act rec" id="recBtn" data-key="movie" title="Start or stop recording (R)">Record</button>
+            <button class="act" data-key="half" title="Hold to focus (H)">Autofocus</button>
+          </div>
+        </section>
+
+        <section class="panel sim">
+          <h2>Simulation</h2>
+          <div class="row">
+            <label for="setupSel">Setup</label>
+            <select id="setupSel"><option value="" hidden>Choose…</option></select>
+          </div>
+          <div class="row">
+            <label for="sceneType">Scene</label>
+            <select id="sceneType">
+              <option value="mountains">Mountains</option>
+              <option value="fixture">Color bars</option>
+              <option value="custom" disabled hidden>Custom</option>
+            </select>
+          </div>
+          <div class="row">
+            <label for="audioType">Sound</label>
+            <select id="audioType">
+              <option value="speech">Speech</option>
+              <option value="mix">Mix</option>
+              <option value="tone">Tone</option>
+              <option value="pink">Pink noise</option>
+              <option value="noise">White noise</option>
+              <option value="sweep">Level sweep</option>
+              <option value="clip">Clipping</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+          <div class="row">
+            <label for="audioLevel">Level</label>
+            <input type="range" id="audioLevel" min="-60" max="0" step="1" value="-12">
+            <output id="audioLabel">−12 dB</output>
+          </div>
+          <div class="row" id="focusGroup">
+            <label for="focusRange">Focus</label>
+            <input type="range" id="focusRange" min="0" max="1000" step="1" value="500" title="Near to infinity">
+            <output id="focusLabel">–</output>
+          </div>
+          <div class="row">
+            <label for="battRange">Battery</label>
+            <input type="range" id="battRange" min="0" max="100" step="1" value="87">
+            <output id="battLabel">87%</output>
+          </div>
+        </section>
+      </aside>
+
+      <section class="dock" id="dock">
+        <nav class="tabs" id="tabs">
+          <button data-tab="setups" class="on">Setups</button>
+          <button data-tab="hw">Hardware</button>
+          <button data-tab="stderr">QEMU log <em id="stderrCount">0</em></button>
+          <button data-tab="serial">Serial console</button>
+          <button data-tab="mon">QEMU monitor</button>
+          <button data-tab="run">Run</button>
+          <span id="fps" class="fps"></span>
+        </nav>
+        <div class="tab on" data-tab="setups">
+          <div class="setups"><table id="setupTable"><tbody></tbody></table></div>
+        </div>
+        <div class="tab" data-tab="hw">
+          <div class="hw">
+            <div><span>Lens</span><b id="lensLabel">–</b><button type="button" class="mini" id="lensToggle">Detach</button></div>
+            <div><span>Focus switch</span><b id="focusAMLabel">–</b><button type="button" class="mini" id="focusAM">Set to M</button></div>
+            <div><span>Memory card</span><b id="cardLabel">–</b><button type="button" class="mini" id="cardToggle">Eject</button>
+              <button type="button" class="mini" id="cardFormat">New blank card…</button></div>
+            <p class="hint">Card changes restart the camera.</p>
+            <div><span>Display frames</span><b id="mFrames">0</b></div>
+            <div><span>Video frames</span><b id="mVideo">0</b></div>
+            <div><span>Body controller</span><b id="mMcu">0/0</b></div>
+            <div><span>Running for</span><b id="mUptime">0 s</b></div>
+          </div>
+        </div>
+        <div class="tab" data-tab="serial">
+          <div class="tab-tools">
+            <button class="mini on" id="conFollow">Follow</button>
+            <button class="mini" id="conClear">Clear</button>
+          </div>
+          <pre class="log" id="conLog"></pre>
+        </div>
+        <div class="tab" data-tab="stderr">
+          <div class="tab-tools">
+            <input id="errFilter" class="filter" placeholder="filter — text, or /regex/" spellcheck="false" />
+            <button class="mini on" id="errFollow">Follow</button>
+            <button class="mini" id="errClear">Clear</button>
+            <span class="hint" id="errMuted"></span>
+          </div>
+          <div class="split">
+            <pre class="log" id="errLog"></pre>
+            <div class="tags"><table id="tagTable"><thead><tr><th>Tag</th><th>Count</th></tr></thead><tbody></tbody></table></div>
+          </div>
+        </div>
+        <div class="tab" data-tab="mon">
+          <div class="tab-tools" id="monChips">
+            <button class="chip">info status</button>
+            <button class="chip">info cpus</button>
+            <button class="chip">info registers -a</button>
+            <button class="chip">qom-get zr-mcu-state</button>
+            <button class="chip">qom-get engine1548-scanout-state</button>
+          </div>
+          <pre class="log" id="monLog"></pre>
+          <form class="prompt" id="monForm">
+            <span>(qemu)</span>
+            <input id="monInput" autocomplete="off" spellcheck="false" placeholder="HMP command or qom-get <property>" />
+          </form>
+        </div>
+        <div class="tab" data-tab="run"><div class="runinfo" id="runInfo"></div></div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <span>Made by kaconAh. Port of WonderLantern z63ui, built on zr-qemu, QEMU and LibRaw. Thanks to Fenestra and RdWing.</span>
+      <button id="creditsBtn">Credits and licenses</button>
+    </footer>
+
+    <div class="zoom" id="zoom" hidden>
+      <div class="zoom-lcd"><canvas id="zoomLcd" width="1280" height="800"></canvas></div>
+      <button class="act" id="zoomClose">Close</button>
+    </div>
+
+    <dialog id="keysDlg">
+      <form method="dialog"><h2>Keyboard shortcuts</h2><button class="act">Close</button></form>
+      <div class="keys">
+        <dl>
+          <dt><kbd>M</kbd></dt><dd>Menu</dd>
+          <dt><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd></dt><dd>Move</dd>
+          <dt><kbd>Enter</kbd></dt><dd>OK</dd>
+          <dt><kbd>P</kbd></dt><dd>Playback</dd>
+          <dt><kbd>X</kbd></dt><dd>Delete</dd>
+          <dt><kbd>L</kbd></dt><dd>Live view</dd>
+          <dt><kbd>V</kbd></dt><dd>Photo / video</dd>
+          <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>Top buttons</dd>
+        </dl>
+        <dl>
+          <dt><kbd>R</kbd></dt><dd>Record button</dd>
+          <dt><kbd>H</kbd></dt><dd>Half press</dd>
+          <dt><kbd>F</kbd> <kbd>Space</kbd></dt><dd>Shutter</dd>
+          <dt><kbd>J</kbd> <kbd>K</kbd></dt><dd>Focus near / far</dd>
+          <dt><kbd>W</kbd> <kbd>T</kbd></dt><dd>Zoom wide / tele</dd>
+          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>Main dial</dd>
+          <dt><kbd>,</kbd> <kbd>.</kbd></dt><dd>Sub dial</dd>
+          <dt><kbd>S</kbd></dt><dd>Screenshot</dd>
+          <dt><kbd>Z</kbd></dt><dd>Actual size</dd>
+        </dl>
+      </div>
+      <p class="hint">Click the screen to touch it. Scroll over a dial to turn it.</p>
+    </dialog>
+
+    <dialog id="instPanel" class="wide">
+      <form method="dialog"><h2>Running cameras</h2><button class="act">Close</button></form>
+      <div class="inst-scroll"><table id="instTable"><thead><tr><th>Process</th><th>CPU</th><th>Memory</th><th>Time</th><th>Firmware</th><th></th></tr></thead><tbody></tbody></table></div>
+    </dialog>
+
+    <dialog id="creditsDlg">
+      <form method="dialog"><h2>Credits and licenses</h2><button class="act">Close</button></form>
+      <ul class="credits">
+        <li><a target="_blank" rel="noopener" href="https://github.com/WonderLantern/zr-qemu">WonderLantern zr-qemu</a><span>The Nikon ZR emulator. GPL-2.0</span></li>
+        <li><a target="_blank" rel="noopener" href="https://www.qemu.org">QEMU</a><span>Machine emulator. GPL-2.0</span></li>
+        <li><a target="_blank" rel="noopener" href="https://github.com/WonderLantern/Fenestra">Fenestra</a><span>WonderLantern camera runtime. CC BY-NC-SA 4.0</span></li>
+        <li><a target="_blank" rel="noopener" href="https://github.com/WonderLantern/z63-qemu">z63ui</a><span>The Z6III interface this one is modeled on</span></li>
+        <li><a target="_blank" rel="noopener" href="https://github.com/RdWing">RdWing</a><span>RAW encoder from z8-qemu, GPL-2.0. z63patch, AGPL-3.0</span></li>
+        <li><a target="_blank" rel="noopener" href="https://www.libraw.org">LibRaw</a><span>N-RAW decoding. LGPL-2.1</span></li>
+        <li><a target="_blank" rel="noopener" href="https://www.videolan.org/developers/x264.html">x264</a> <a target="_blank" rel="noopener" href="https://www.x265.org">x265</a><span>Video encoding. GPL-2.0</span></li>
+      </ul>
+      <p class="hint">Independent research project, not affiliated with Nikon. Bring your own firmware.</p>
+    </dialog>
+
+    <div class="toasts" id="toasts"></div>
+    <script src="/app.js"></script>
+  </body>
+</html>

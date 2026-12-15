@@ -19,6 +19,9 @@ static void check_ten_bit(void) {
         uint8_t raw[8];
         for (unsigned i=0;i<4;i++) { raw[2*i]=value; raw[2*i+1]=value>>8; }
         NikonRawPixels *p=nikon_raw_pixels_new(raw,2,2,0,4095);
+        uint8_t rgb[3];
+        nikon_raw_pixels_rgb(p, 0, 0, 8, 6, rgb);
+        assert(rgb[0] == rgb[1] && rgb[1] == rgb[2]);
         uint16_t *out=nikon_raw_pixels_yuv10(p,8,6);
         assert(out);
         double linear=(double)value/4095;
@@ -31,13 +34,50 @@ static void check_ten_bit(void) {
         non_eight_bit += wanted != (eight*1023+127)/255;
         assert(!nikon_raw_pixels_yuv10(p,7,6));
         assert(!nikon_raw_pixels_yuv10(p,8,0));
-        assert(!nikon_raw_pixels_yuv10(p,4098,2));
+        assert(!nikon_raw_pixels_yuv10(p,8194,2));
         g_free(out);nikon_raw_pixels_free(p);
     }
     assert(non_eight_bit>1000);
     assert(!nikon_raw_pixels_yuv10(NULL,8,6));
 }
+#include "../qemu/nikon-preview-lut.h"
+static void check_preview_lut(void)
+{
+    /* Encode one cube axis into neutral luma. Verify channel order, every
+     * interpolation fraction and both extrema, including the last corner. */
+    uint8_t grid[WL_LUT_BYTES];
+    for (unsigned axis = 0; axis < 3; axis++) {
+        for (unsigned i = 0; i < 17*17*17; i++) {
+            unsigned sample = i / (axis == 0 ? 1 : axis == 1 ? 17 : 289) % 17;
+            unsigned level = MIN(sample * 256, 4095u);
+            uint8_t *p = grid + 6*i;
+            p[0] = level;
+            p[1] = level >> 8;
+            p[2] = p[4] = 0;
+            p[3] = p[5] = 8;
+        }
+        for (int i = 0; i < 256; i++) {
+            int rgb[] = {i, (147*i) & 255, 255-i};
+            int expected = rgb[axis];
+            preview_apply(grid, rgb);
+            assert(abs(rgb[0] - expected) <= 1);
+            assert(rgb[0] == rgb[1] && rgb[1] == rgb[2]);
+        }
+        int white[] = {255,255,255};
+        preview_apply(grid, white);
+        assert(white[0] == 255 && white[1] == 255 && white[2] == 255);
+    }
+    const uint8_t red[] = {0xc7, 4, 0x4c, 5, 0xff, 15};
+    for (unsigned i = 0; i < sizeof(grid); i += sizeof(red)) {
+        memcpy(grid + i, red, sizeof(red));
+    }
+    int color[] = {73, 92, 175};
+    preview_apply(grid, color);
+    assert(color[0] == 255 && color[1] <= 1 && color[2] <= 1);
+}
+
 int main(void) {
+    check_preview_lut();
     check_ten_bit();
     const uint8_t red[8] = {255,15,0,0,0,0,0,0};
     const uint8_t white[8] = {255,15,255,15,255,15,255,15};

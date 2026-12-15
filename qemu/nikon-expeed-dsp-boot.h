@@ -10,6 +10,10 @@
 #define WL_DSP_SESSION_ALLOCATION_BYTES 0x56e40
 #define WL_DSP_SESSION_WORKSPACE_BYTES 0x44e00
 #define WL_DSP_MODULE_WORKSPACE_BYTES 0x384d00
+#define WL_TRACKER_OPCODE 0x16
+#define WL_TRACKER_REQUEST_BYTES 0x58
+#define WL_TRACKER_RESULT_BYTES 0x158
+#define WL_TRACKER_VALID_OFFSET 0x150
 #include <zlib.h>
 #include "nikon-expeed-motion.h"
 #include "nikon-expeed-correction.h"
@@ -23,6 +27,7 @@ typedef struct WlDspBootChannel {
     uint32_t tx_written[8], last_tx[16], last_tx_written, last_tx_control;
     uint32_t last_tx_claim, last_tx_route, last_tx_destination;
     unsigned tx_slot;
+    uint64_t refused_opcodes;
     bool reset_held, scheduled, booted, rx_pending, tx_scheduled, tx_pending;
     uint64_t requests, replies, acknowledgements, cancelled;
     uint64_t tx_requests, tx_confirmations, tx_acks, tx_cancelled;
@@ -71,16 +76,111 @@ static bool dsp_session_ram_address(NikonZ9State *s, unsigned channel,
 }
 static bool dsp_session_overlap(uint64_t a, uint32_t na, uint64_t b, uint32_t nb)
 { return a < b + nb && b < a + na; }
+/* C2.00 DSPS0 0x26, two in-place preview descriptors and an RGB grid.
+ * Only model LCD transfer. Never modify guest video, encoder or raw data. */
+static bool dsp_preview_submit(NikonZ9State *s, WlDspBootChannel *d,
+                               const uint32_t *words, uint32_t written)
+{
+    uint8_t src[136], dst[68];
+    uint64_t a, b, y, uv, grid;
+    uint32_t bytes;
+    const unsigned lut_bytes = WL_LUT_BYTES;
+    if (written != 15 || words[3] || d->channel || d->init_scheduled ||
+        d->init_ready || d->rx_is_init || d->correction.queued || d->correction.rx ||
+        !dsp_session_ram_address(s, 0, words[1], sizeof(src), &a) ||
+        !dsp_session_ram_address(s, 0, words[2], sizeof(dst), &b) ||
+        dsp_session_overlap(a, sizeof(src), b, sizeof(dst)) ||
+        address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                           src, sizeof(src)) != MEMTX_OK ||
+        address_space_read(&address_space_memory, b, MEMTXATTRS_UNSPECIFIED,
+                           dst, sizeof(dst)) != MEMTX_OK) {
+        return false;
+    }
+    unsigned w = ldl_le_p(src + 32), h = ldl_le_p(src + 36);
+    unsigned pitch = ldl_le_p(src + 40);
+    if (!w || !h || ((w | h) & 1) || w > 1280 || h > 800 ||
+        pitch < w || pitch > 2048 || ldl_le_p(src + 44) != pitch ||
+        memcmp(src, dst, 48) || ldl_le_p(src + 4) || ldl_le_p(src + 12) ||
+        ldl_le_p(src + 132)) {
+        return false;
+    }
+    bytes = pitch * h;
+    if (!dsp_session_ram_address(s, 0, ldl_le_p(src), bytes, &y) ||
+        !dsp_session_ram_address(s, 0, ldl_le_p(src + 8), bytes / 2, &uv) ||
+        !dsp_session_ram_address(s, 0, ldl_le_p(src + 128), lut_bytes, &grid) ||
+        dsp_session_overlap(y, bytes, uv, bytes / 2) ||
+        dsp_session_overlap(y, bytes, grid, lut_bytes) ||
+        dsp_session_overlap(uv, bytes / 2, grid, lut_bytes)) {
+        return false;
+    }
+    WlPreviewLut *lut = &s->preview_luts[0];
+    for (unsigned i = 0; i < ARRAY_SIZE(s->preview_luts); i++) {
+        WlPreviewLut *item = &s->preview_luts[i];
+        if (item->y == y) {
+            lut = item;
+            break;
+        }
+        if (item->frame < lut->frame) {
+            lut = item;
+        }
+    }
+    lut->y = 0;
+    if (address_space_read(&address_space_memory, grid, MEMTXATTRS_UNSPECIFIED,
+                           lut->data, lut_bytes) != MEMTX_OK) {
+        return false;
+    }
+    lut->y = y;
+    lut->uv = uv;
+    lut->frame = s->raw_pipeline_frames;
+    lut->pitch = pitch;
+    lut->width = w;
+    lut->height = h;
+    s->preview_requests++;
+    d->init_is_correction = false;
+    d->init_opcode = words[0];
+    d->init_group = 0;
+    d->init_parameter = a;
+    d->init_workspace = 0;
+    d->init_workspace_bytes = 0;
+    d->init_reject_code = 0;
+    d->init_requests++;
+    d->init_scheduled = true;
+    timer_mod(d->init_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WL_DSP_BOOT_DELAY_NS);
+    return true;
+}
 static bool dsp_correction_submit(NikonZ9State *s, WlDspBootChannel *d,
                                   const uint32_t *words, uint32_t written)
 {
     WlCorrectionWork *c = &d->correction; c->reject = 1;
     memcpy(d->init_debug_window, s->bus_windows[3 + d->channel][1][0], sizeof(d->init_debug_window));
-    if (!s->dsp_correction_init_model || d->channel || written != 15 || words[2] || words[3] ||
+    if (!s->dsp_correction_init_model || d->channel || written != 15 ||
+            (words[2] && !(s->zr_photo_capture_model && words[0] == 6)) || words[3] ||
             d->init_scheduled || d->init_ready || d->rx_is_init || c->queued || c->rx) { return false; }
     if (words[0] == 1) {
         c->reject = 2;
         if (!c->configured) { return false; }
+    } else if (words[0] == 6) {
+        /* P11 ZR PHOTO still capture: after the single RAW frame reaches RAM
+         * (d980 401e) the original pipeline sends opcode4 (RAM-source init,
+         * accepted above) and then opcode6 to DSPS0 with two descriptor
+         * blocks (words1/2). Functional contract only (zr-photo-capture-model):
+         * require a configured session, log both blocks and reply success.
+         * No vendor pixel correction runs; the RAW frame is left unchanged. */
+        uint8_t blocks[2][0x80];
+        uint64_t addr[2];
+        c->reject = 20;
+        if (!c->configured) { return false; }
+        for (unsigned i = 0; i < 2; i++) {
+            if (!dsp_session_ram_address(s, 0, words[1 + i], sizeof(blocks[i]), &addr[i]) ||
+                    address_space_read(&address_space_memory, addr[i], MEMTXATTRS_UNSPECIFIED,
+                        blocks[i], sizeof(blocks[i])) != MEMTX_OK) { return false; }
+            fprintf(stderr, "ZR_PHOTO_CPC6 block%u local=%x phys=%" PRIx64 ":", i, words[1 + i], addr[i]);
+            for (unsigned k = 0; k < sizeof(blocks[i]); k += 4) {
+                fprintf(stderr, " %08x", ldl_le_p(blocks[i] + k));
+            }
+            fputc('\n', stderr);
+        }
+        c->photo_runs++;
     } else if (words[0] == 0) {
         uint8_t header[WL_CPC_PARAMETER_BYTES], payload[WL_CPC_CALIBRATION_BYTES];
         uint64_t parameter, calibration;
@@ -123,6 +223,59 @@ static bool dsp_correction_submit(NikonZ9State *s, WlDspBootChannel *d,
         c->raw_count = lduw_le_p(payload);
         c->parameter_crc = crc32(0, header, sizeof(header));
         c->calibration_crc = crc32(0, payload, sizeof(payload));
+    } else if (words[0] == 4) {
+        /* ZR R3D zoom view (lever -> LV mode 3, 12-bit RAW frame in RAM):
+         * original 0x4106adfc -> q_req 0x40e97f64 sends opcode4 to DSPS0.
+         * Same two-descriptor parameter block as opcode0 (0x40e98d2c
+         * translates both), but the frame source at +56 is a RAM-local
+         * address instead of the streaming token, the calibration table
+         * is larger (+32, 4512 B) and +108/+124 are zero. Functional
+         * contract only: validate, take the same neighbor plan and reply
+         * success; no vendor pixel arithmetic runs. */
+        uint8_t header[WL_CPC_PARAMETER_BYTES], payload[WL_CPC_CALIBRATION_BYTES];
+        uint64_t parameter, calibration, frame;
+        c->reject = 13;
+        if (!dsp_session_ram_address(s, 0, words[1], sizeof(header), &parameter) ||
+                address_space_read(&address_space_memory, parameter, MEMTXATTRS_UNSPECIFIED,
+                    header, sizeof(header)) != MEMTX_OK) { return false; }
+        c->reject = 14;
+        uint64_t local = ldq_le_p(header), source = ldq_le_p(header + 56);
+        uint32_t table = ldl_le_p(header + 32);
+        if (local > UINT32_MAX || source > UINT32_MAX || table < 2 || table > 0x4000 ||
+                ldl_le_p(header + 36) != 1 || ldl_le_p(header + 40) != table ||
+                ldl_le_p(header + 52) != 16) { return false; }
+        uint32_t w = ldl_le_p(header + 88), h = ldl_le_p(header + 92), pitch = ldl_le_p(header + 96);
+        uint64_t bytes = (uint64_t)pitch * h;
+        c->reject = 15;
+        if (w < 4 || h < 4 || w > 16384 || h > 16384 || pitch < w || pitch > 4 * w + 512 ||
+                bytes > 512 * MiB) { return false; }
+        c->reject = 16;
+        uint32_t take = MIN(table, (uint32_t)sizeof(payload));
+        memset(payload, 0, sizeof(payload));
+        if (!dsp_session_ram_address(s, 0, local, table, &calibration) ||
+                dsp_session_overlap(parameter, sizeof(header), calibration, table) ||
+                address_space_read(&address_space_memory, calibration, MEMTXATTRS_UNSPECIFIED,
+                    payload, take) != MEMTX_OK) { return false; }
+        c->reject = 17;
+        if (source != 0xe0000000 && source != local &&
+                !dsp_session_ram_address(s, 0, source, 4, &frame)) { return false; }
+        /* Records beyond the owned frame are not planned (they keep the
+         * table untouched); clamp count to the 50 planned records. */
+        unsigned count = MIN(lduw_le_p(payload), 50);
+        for (unsigned i = 0; i < count; i++) {
+            if (lduw_le_p(payload + 2 + i * 30) >= w || lduw_le_p(payload + 4 + i * 30) >= h) {
+                count = i; break;
+            }
+        }
+        memcpy(c->parameters, header, sizeof(header)); memcpy(c->payload, payload, sizeof(payload));
+        c->parameter = parameter; c->calibration = calibration;
+        c->width = w; c->height = h; c->stride = pitch; c->frame_bytes = bytes;
+        c->raw_count = count;
+        c->parameter_crc = crc32(0, header, sizeof(header));
+        c->calibration_crc = crc32(0, payload, sizeof(payload));
+        c->zoom_requests++;
+        fprintf(stderr, "Z9_DSP_CPC_OPCODE4 requests=%" PRIu64 " %ux%u pitch=%x table=%u; R3D zoom correction init\n",
+                c->zoom_requests, w, h, pitch, table);
     } else { c->reject = 8; return false; }
     c->reject = 0; c->opcode = words[0]; c->queued = true; c->requests++;
     d->init_is_correction = true;
@@ -146,6 +299,21 @@ static void dsp_motion_complete(void *opaque)
 {
     WlDspBootChannel *d = opaque; WlMotionJob *m = &d->motion;
     if (!m->scheduled || d->reset_held) { return; }
+    if (m->opcode == WL_TRACKER_OPCODE) {
+        /* Explicit "no target" result; see dsp_tracker_submit(). */
+        uint8_t none[2] = {0};
+        m->scheduled = false;
+        if (address_space_write(&address_space_memory, m->result + WL_TRACKER_VALID_OFFSET,
+                MEMTXATTRS_UNSPECIFIED, none, sizeof(none)) != MEMTX_OK) {
+            unknown_access(d->owner, wl_dsp_mailboxes[d->channel] + 0x108, 1, 4, true);
+            return;
+        }
+        m->completed++; m->bytes_written += sizeof(none);
+        m->features = m->tracks = m->inliers = 0; m->dx = m->dy = 0; m->result_crc = 0;
+        m->ready = true;
+        dsp_motion_try_reply(d);
+        return;
+    }
     if (m->opcode == 0x18) {
         WlMovingWork *w = &m->moving;
         static const unsigned bpp[8] = {1, 1, 4, 2, 2, 2, 2, 2};
@@ -228,7 +396,21 @@ static bool dsp_motion_submit(NikonZ9State *s, WlDspBootChannel *d,
     m->reject = 5;
     for (unsigned i = 0; i < 4; i++) {
         for (unsigned j = i + 1; j < 4; j++) {
-            if (dsp_session_overlap(addresses[i], sizes[i], addresses[j], sizes[j])) { return false; }
+            if (dsp_session_overlap(addresses[i], sizes[i], addresses[j], sizes[j])) {
+                /* P11: the PHOTO capture 0x1a job names its source image inside
+                 * the session workspace (source == workspace). The functional
+                 * 0x1a backend copies the source at submit and writes only the
+                 * result, so this aliasing is harmless; accept it opt-in. */
+                if (s->zr_photo_capture_model && i == 1 && j == 2 && source == workspace) {
+                    continue;
+                }
+                if (s->zr_photo_capture_model) {
+                    fprintf(stderr, "ZR_PHOTO_MOTION_OVERLAP %u/%u config=%" PRIx64 " source=%" PRIx64
+                            " workspace=%" PRIx64 " result=%" PRIx64 " %ux%u stride=%u\n", i, j,
+                            config, source, workspace, result, width, height, stride);
+                }
+                return false;
+            }
         }
     }
     m->reject = 6;
@@ -243,6 +425,60 @@ static bool dsp_motion_submit(NikonZ9State *s, WlDspBootChannel *d,
     m->requests++; m->scheduled = true;
     /* Functional host job deadline, independent of CEVA instruction/pause
      * timing. TX confirmation remains transport, never numerical completion. */
+    timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WL_DSP_BOOT_DELAY_NS);
+    return true;
+}
+/* DSPS1 opcode 0x16: subject tracker. The C2.00 caller (ZR 41202c74 and
+ * 41202e00) queues it behind the motion jobs of the same channel and waits up
+ * to 30 s for the reply, so a dropped message holds live view, REC start and
+ * REC stop, and a timed-out job is later completed on a reused stack frame.
+ *
+ * words[1] -> {u64 request, u64 0x58, u8 step}, words[2] -> {u64 result,
+ * u64 0x158}. The request names 1..6 windows (u16 x, y, w, h from +0x28) in an
+ * 8-bit image (+8 address, +0x18 w/h, +0x1c stride). The caller clears the u16
+ * at result+0x150 before submitting and treats only 1 as a usable response.
+ *
+ * The tracking network is not implemented. The job is checked and completed
+ * with that flag at 0, the firmware's own "no target found"; no position,
+ * score or response map is invented. */
+static bool dsp_tracker_submit(NikonZ9State *s, WlDspBootChannel *d,
+                               const uint32_t *words, uint32_t written)
+{
+    WlMotionJob *m = &d->motion;
+    uint8_t in[0x18], out[0x10], request[WL_TRACKER_REQUEST_BYTES];
+    uint64_t config, reply, source, result;
+    m->reject = 32;
+    if (!s->dsp_motion_functional_model || d->channel != 1 || written != 15 ||
+            words[3] > 1 || m->scheduled || m->ready || m->rx ||
+            d->init_scheduled || d->init_ready || d->rx_is_init || !d->init_configured) { return false; }
+    m->reject = 33;
+    if (!dsp_session_ram_address(s, 1, words[1], sizeof(in), &config) ||
+            !dsp_session_ram_address(s, 1, words[2], sizeof(out), &reply) ||
+            address_space_read(&address_space_memory, config, MEMTXATTRS_UNSPECIFIED,
+                in, sizeof(in)) != MEMTX_OK ||
+            address_space_read(&address_space_memory, reply, MEMTXATTRS_UNSPECIFIED,
+                out, sizeof(out)) != MEMTX_OK) { return false; }
+    m->reject = 34;
+    if (ldq_le_p(in) > UINT32_MAX || ldq_le_p(in + 8) != WL_TRACKER_REQUEST_BYTES ||
+            ldq_le_p(out) > UINT32_MAX || ldq_le_p(out + 8) != WL_TRACKER_RESULT_BYTES ||
+            !dsp_session_ram_address(s, 1, ldq_le_p(in), WL_TRACKER_REQUEST_BYTES, &config) ||
+            !dsp_session_ram_address(s, 1, ldq_le_p(out), WL_TRACKER_RESULT_BYTES, &result) ||
+            address_space_read(&address_space_memory, config, MEMTXATTRS_UNSPECIFIED,
+                request, sizeof(request)) != MEMTX_OK) { return false; }
+    unsigned count = ldl_le_p(request);
+    unsigned width = lduw_le_p(request + 0x18), height = lduw_le_p(request + 0x1a);
+    unsigned stride = lduw_le_p(request + 0x1c);
+    m->reject = 35;
+    if (count > 6 || (count && (!width || !height || stride < width ||
+            ldq_le_p(request + 8) > UINT32_MAX ||
+            !dsp_session_ram_address(s, 1, ldq_le_p(request + 8), stride * height, &source)))) {
+        return false;
+    }
+    m->config = config; m->source = count ? source : 0; m->result = result; m->workspace = 0;
+    m->width = width; m->height = height; m->stride = stride;
+    m->input_bytes = 0; m->result_bytes = WL_TRACKER_RESULT_BYTES; m->input_crc = 0;
+    m->opcode = words[0]; m->group = words[3]; m->reject = 0;
+    m->requests++; m->tracker_requests++; m->scheduled = true;
     timer_mod(m->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WL_DSP_BOOT_DELAY_NS);
     return true;
 }
@@ -515,6 +751,9 @@ static bool dsp_boot_csr_write(NikonZ9State *s, hwaddr addr,
         if (value) {
             motion_job_reset(&d->motion);
             correction_reset(&d->correction);
+            if (!channel) {
+                memset(s->preview_luts, 0, sizeof(s->preview_luts));
+            }
             d->init_is_correction = false;
             if (d->init_scheduled || d->init_ready || d->rx_is_init) { d->init_cancelled++; }
             timer_del(d->init_timer);
@@ -583,6 +822,20 @@ invalid:
     unknown_access(s, addr, *value, size, write);
     if (!write) { *value = 0; }
     return true;
+}
+/* The firmware waits for a reply to every queued command, so name each
+ * refused opcode once. The shared unknown-access log stops after 32 lines and
+ * one unmodelled peripheral can use them all before the first DSP job. */
+static void dsp_log_refused(WlDspBootChannel *d, unsigned slot)
+{
+    uint32_t opcode = d->tx[slot][0];
+    if (opcode < 64) {
+        if (d->refused_opcodes & (UINT64_C(1) << opcode)) { return; }
+        d->refused_opcodes |= UINT64_C(1) << opcode;
+    }
+    fprintf(stderr, "ZR_DSP_REFUSED DSPS%u opcode=0x%x words=%x/%x/%x reject=%u\n",
+            d->channel, opcode, d->tx[slot][1], d->tx[slot][2], d->tx[slot][3],
+            d->channel == 1 ? d->motion.reject : 0);
 }
 static bool dsp_boot_mailbox_access(NikonZ9State *s, hwaddr addr,
                                     uint64_t *value, unsigned size, bool write)
@@ -675,9 +928,23 @@ static bool dsp_boot_mailbox_access(NikonZ9State *s, hwaddr addr,
                 if (!dsp_moving_submit(s, d, d->tx[slot], d->tx_written[slot])) { goto invalid; }
             } else if (s->dsp_motion_functional_model && d->channel == 1 &&
                     (d->tx[slot][0] == 0x1a || d->tx[slot][0] == 0x1b)) {
-                if (!dsp_motion_submit(s, d, d->tx[slot], d->tx_written[slot])) { goto invalid; }
+                if (!dsp_motion_submit(s, d, d->tx[slot], d->tx_written[slot])) {
+                    if (s->zr_photo_capture_model) {
+                        fprintf(stderr, "ZR_PHOTO_MOTION_REJECT op=%x reject=%u words=%x/%x/%x\n",
+                                d->tx[slot][0], d->motion.reject, d->tx[slot][1], d->tx[slot][2],
+                                d->tx[slot][3]);
+                    }
+                    goto invalid;
+                }
+            } else if (s->dsp_session_init_model && !d->channel && d->tx[slot][0] == 0x26) {
+                if (!dsp_preview_submit(s, d, d->tx[slot], d->tx_written[slot])) { goto invalid; }
+            } else if (s->dsp_motion_functional_model && d->channel == 1 &&
+                    d->tx[slot][0] == WL_TRACKER_OPCODE) {
+                if (!dsp_tracker_submit(s, d, d->tx[slot], d->tx_written[slot])) { goto invalid; }
             } else if (s->dsp_correction_init_model && !d->channel &&
-                    (d->tx[slot][0] == 0 || d->tx[slot][0] == 1)) {
+                    (d->tx[slot][0] == 0 || d->tx[slot][0] == 1 ||
+                     d->tx[slot][0] == 4 ||
+                     (s->zr_photo_capture_model && d->tx[slot][0] == 6))) {
                 if (!dsp_correction_submit(s, d, d->tx[slot], d->tx_written[slot])) { goto invalid; }
             } else if (!dsp_session_submit(s, d, d->tx[slot], d->tx_written[slot])) { goto invalid; }
             d->tx_slot = slot;
@@ -703,6 +970,14 @@ static bool dsp_boot_mailbox_access(NikonZ9State *s, hwaddr addr,
     }
     return false;
 invalid:
+    for (unsigned channel = 0; write && channel < 3; channel++) {
+        hwaddr off = addr - wl_dsp_mailboxes[channel];
+        if (off >= 0x100 && off < 0x500 && (off - 0x100) % 0x80 == 0x08) {
+            WlDspBootChannel *d = &s->dsp_boot->channels[channel];
+            unsigned slot = (off - 0x100) / 0x80;
+            if (d->booted && d->tx_written[slot]) { dsp_log_refused(d, slot); }
+        }
+    }
     unknown_access(s, addr, *value, size, write);
     if (!write) { *value = 0; }
     return true;
@@ -768,14 +1043,14 @@ static char *get_dsp_motion_state(Object *obj, Error **errp)
         ",\"bytes_written\":%" PRIu64 ",\"opcode\":%u,\"group\":%u,\"width\":%u,\"height\":%u,\"stride\":%u,"
         "\"source\":%" PRIu64 ",\"result\":%" PRIu64 ",\"input_bytes\":%u,\"result_bytes\":%u,"
         "\"input_crc32\":%u,\"result_crc32\":%u,\"new_features\":%u,\"tracks\":%u,\"inliers\":%u,"
-        "\"dx\":%d,\"dy\":%d,\"reject\":%u,\"group_point_counts\":[%u,%u],"
+        "\"dx\":%d,\"dy\":%d,\"reject\":%u,\"tracker_requests\":%" PRIu64 ",\"group_point_counts\":[%u,%u],"
         "\"original_dsp_execution\":false,\"scope\":\"explicit functional FAST9/SAD translation and message results; original CEVA, KRAN scores/classification/age and physical timing unproved\"}",
         s->dsp_motion_functional_model ? "true" : "false", m->scheduled ? "true" : "false",
         m->ready ? "true" : "false", m->rx ? "true" : "false",
         m->requests, m->completed, m->replies, m->acks, m->cancelled, m->bytes_read, m->bytes_written,
         m->opcode, m->group, m->width, m->height, m->stride, m->source, m->result,
         m->input_bytes, m->result_bytes, m->input_crc, m->result_crc, m->features, m->tracks,
-        m->inliers, m->dx, m->dy, m->reject, m->history[0].count, m->history[1].count);
+        m->inliers, m->dx, m->dy, m->reject, m->tracker_requests, m->history[0].count, m->history[1].count);
 }
 static bool get_dsp_correction_init_model(Object *obj, Error **errp)
 { return NIKON_Z9_LAB(obj)->dsp_correction_init_model; }
@@ -799,14 +1074,14 @@ static char *get_dsp_correction_state(Object *obj, Error **errp)
         ",\"calibration\":%" PRIu64 ",\"width\":%u,\"height\":%u,\"stride\":%u,\"frame_bytes\":%u,"
         "\"parameter_crc32\":%u,\"calibration_crc32\":%u,\"context_crc32\":%u,"
         "\"parameter_bytes_read\":%" PRIu64 ",\"calibration_bytes_read\":%" PRIu64
-        ",\"internal_bytes_written\":%" PRIu64 ",\"plan_count\":%u,\"plan_crc32\":%u,\"parameter_hex\":\"",
+        ",\"internal_bytes_written\":%" PRIu64 ",\"zoom_requests\":%" PRIu64 ",\"photo_runs\":%" PRIu64 ",\"plan_count\":%u,\"plan_crc32\":%u,\"parameter_hex\":\"",
         s->dsp_correction_init_model ? "true" : "false", c->queued ? "true" : "false",
         c->configured ? "true" : "false", c->rx ? "true" : "false",
         c->requests, c->completed, c->replies, c->acks, c->cancelled, c->resets,
         c->opcode, c->reject, c->raw_count, c->parameter, c->calibration,
         c->width, c->height, c->stride, c->frame_bytes, c->parameter_crc, c->calibration_crc,
         c->context_crc, c->parameter_bytes_read, c->calibration_bytes_read, c->internal_bytes_written,
-        c->plan_count, c->plan_crc);
+        c->zoom_requests, c->photo_runs, c->plan_count, c->plan_crc);
     for (unsigned i = 0; i < sizeof(c->parameters); i++) { g_string_append_printf(out, "%02x", c->parameters[i]); }
     g_string_append(out, "\",\"calibration_hex\":\"");
     for (unsigned i = 0; i < sizeof(c->payload); i++) { g_string_append_printf(out, "%02x", c->payload[i]); }
@@ -825,7 +1100,9 @@ static char *get_dsp_boot_mailbox_state(Object *obj, Error **errp)
 {
     NikonZ9State *s = NIKON_Z9_LAB(obj);
     GString *out = g_string_new(NULL);
-    g_string_append_printf(out, "{\"enabled\":%s,\"channels\":[", s->dsp_boot_mailbox_model ? "true" : "false");
+    g_string_append_printf(out, "{\"preview_requests\":%" PRIu64 ",\"preview_scans\":%" PRIu64 ",",
+                           s->preview_requests, s->preview_scans);
+    g_string_append_printf(out, "\"enabled\":%s,\"channels\":[", s->dsp_boot_mailbox_model ? "true" : "false");
     if (s->dsp_boot) {
         for (unsigned i = 0; i < 3; i++) {
             WlDspBootChannel *d = &s->dsp_boot->channels[i];

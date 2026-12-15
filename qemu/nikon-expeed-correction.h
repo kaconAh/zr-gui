@@ -21,7 +21,7 @@ typedef struct WlCorrectionWork {
     uint8_t context[WL_CPC_CONTEXT_BYTES];
     WlCorrectionPoint plan[50];
     uint32_t plan_count, plan_crc;
-    uint64_t requests, completed, replies, acks, cancelled, resets;
+    uint64_t requests, completed, replies, acks, cancelled, resets, zoom_requests, photo_runs;
     uint64_t parameter_bytes_read, calibration_bytes_read, internal_bytes_written;
 } WlCorrectionWork;
 
@@ -37,7 +37,10 @@ static void correction_reset(WlCorrectionWork *c)
 
 static void correction_initialize(WlCorrectionWork *c)
 {
-    if (c->opcode == 1) {
+    if (c->opcode == 6) {
+        /* P11 photo opcode6: execution request on the configured session;
+         * the functional backend keeps context and plan unchanged. */
+    } else if (c->opcode == 1) {
         /* Both original reset functions ignore their two caller arguments.
          * CPC ResetAddress clears its owned address-generation word+1540. */
         stl_le_p(c->context + 1540, 0); c->resets++;

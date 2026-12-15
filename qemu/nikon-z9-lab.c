@@ -33,9 +33,20 @@
 #include "target/arm/cpu.h"
 #include "target/arm/arm-powerctl.h"
 #include "nikon-raw-pixels.h"
+#include "nikon-preview-lut.h"
+#include "nikon-zr-scene.h"
+#include "nikon-zr-face-detect.h"
+#include "nikon-zr-nor-lv-section.h"
+#include "nikon-zr-pdaf.h"
 #include "nikon-temporal-bayer.h"
 #include "nikon-expeed-register-image.h"
 #include "nikon-dma-observe.h"
+#include "nikon-gdma-window.h"
+#include "nikon-zr-lens-af.h"
+#include "hw/sd/sdhci.h"
+#include "hw/sd/sd.h"
+#include "system/block-backend.h"
+#include "system/blockdev.h"
 
 #define TYPE_NIKON_Z9_LAB MACHINE_TYPE_NAME("nikon-z9-lab")
 #define Z9_NAND_MAIN 2048u
@@ -271,6 +282,59 @@ typedef struct Ex7CaptureSurface {
     uint64_t generation, serial, y, uv, count_passes, commits;
 } Ex7CaptureSurface;
 
+/* ZR_LOG=quiet (interactive zrui): drop the per-event Z9_ and ZR_ trace lines
+ * that flood stderr at ~3000 lines/s; keep anything that looks like a fault.
+ * The probe harness never sets it (it audits these lines). */
+static int z9_log_quiet = -1;
+/* A trace line printed by several fprintf calls (head, per-word loop, tail) is
+ * dropped as a whole: once its Z9_/ZR_ head is dropped, the following fragments
+ * up to the terminating newline are dropped too. */
+static bool z9_log_dropping_line;
+
+/* "error" as a word (fault text), not inside a field name such as the
+ * mean_abs_error= of the per-frame Z9_1524_MVD trace. */
+static bool z9_fmt_has_error_word(const char *fmt)
+{
+    for (const char *p = fmt; (p = strstr(p, "error")); p += 5) {
+        bool head = p == fmt || (p[-1] != '_' && !g_ascii_isalnum(p[-1]));
+        bool tail = p[5] != '=' && p[5] != '_' && !g_ascii_isalnum(p[5]);
+        if (head && tail) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int z9_fprintf(FILE *stream, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
+static int z9_fprintf(FILE *stream, const char *fmt, ...)
+{
+    if (stream == stderr) {
+        if (z9_log_quiet < 0) {
+            const char *v = getenv("ZR_LOG");
+            z9_log_quiet = v && !strcmp(v, "quiet");
+        }
+        if (z9_log_quiet) {
+            bool drop = z9_log_dropping_line ||
+                ((!strncmp(fmt, "Z9_", 3) || !strncmp(fmt, "ZR_", 3)) &&
+                 strncmp(fmt, "Z9_W5T", 6) &&   /* printed only with ZR_WAVE5_TRACE=1 */
+                 !strstr(fmt, "UNKNOWN") && !strstr(fmt, "reject") && !strstr(fmt, "fault") &&
+                 !strstr(fmt, "FATAL") && !strstr(fmt, "unanswered") &&
+                 !z9_fmt_has_error_word(fmt));
+            if (drop) {
+                size_t n = strlen(fmt);
+                z9_log_dropping_line = !(n && fmt[n - 1] == '\n');
+                return 0;
+            }
+        }
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vfprintf(stream, fmt, ap);
+    va_end(ap);
+    return r;
+}
+#define fprintf(stream, ...) z9_fprintf(stream, __VA_ARGS__)
+
 struct NikonZ9State {
     MachineState parent;
     MemoryRegion image_ram;
@@ -334,6 +398,15 @@ struct NikonZ9State {
     uint32_t usb_soc_config[4];
     uint32_t zr_control1782_config[5];
     bool zr_sd_empty_fixture;
+    bool zr_sd_card;
+    bool zr_sd_fault_model;
+    char *zr_sd_drive;
+    DeviceState *zr_sdhci;
+    MemoryRegion zr_sd_window, zr_sd_dma, zr_sd_dma_alias[8];
+    uint64_t zr_sd_dma_key[8][3];
+    bool zr_sd_dma_live[8], zr_sd_dma_built;
+    uint32_t zr_sd_vendor[0x10000 / 4];
+    bool zr_sd_trace;
     uint32_t zr_display_shared_config[5];
     uint32_t zr_display_output_config[0x414 / 4];
     bool zr_dsi_command_model;
@@ -363,6 +436,12 @@ struct NikonZ9State {
     uint8_t nor_program[256];
     QEMUTimer *nor_command_timer, *nor_media_timer;
     uint64_t nor_commands, nor_erases, nor_programs, nor_bytes, nor_errors;
+    /* Opt-in NOR persistence between runs (WL_ZR_NOR_PERSIST=<log file>, default off):
+     * every completed erase/program is appended to the log and the log is replayed
+     * into the image aperture shortly after reset, before the guest reads its settings. */
+    char *nor_persist_path;
+    QEMUTimer *nor_persist_timer;
+    uint64_t nor_persist_replayed;
     uint32_t peripheral_global[3];
     uint32_t peripheral24[24][7];
     qemu_irq peripheral24_irq[24];
@@ -381,11 +460,95 @@ struct NikonZ9State {
     GHashTable *audio_register_map;
     unsigned audio_register_phase, audio_register_address;
     uint64_t audio_register_writes, audio_register_reads, audio_register_reset_reads, audio_program_writes;
+    uint64_t audio_program_bursts;
     QEMUTimer *serial_write_peer_timer;
     uint64_t serial_write_peer_descriptor, serial_write_peer_limit;
     uint64_t serial_write_peer_words, serial_write_peer_batches;
     const char *serial_write_peer_fault;
     GChecksum *serial_write_peer_source_hash, *serial_write_peer_wire_hash;
+    bool zr_serial_autoclock_model;
+    QEMUTimer *zr_serial_autoclock_timer;
+    uint32_t zr_serial_pio_logged_mask, zr_serial_fifo_logged_mask;
+    bool zr_mcu_peer_model;
+    bool zr_mcu_input_hold;
+    bool zr_boot_video;
+    bool zr_audio_dsp_handshake;
+    bool zr_audio_dsp_model;
+    int zr_battery_pct;
+    bool zr_battery_on;
+    uint64_t zr_battery_record, zr_battery_writes;
+    QEMUTimer *zr_battery_timer;
+    struct ZrAudioDsp *zr_adsp;
+    /* zr-code-patch: explicit lab instruction patches in guest RAM, verified */
+    uint64_t zr_code_patch_addr[8];
+    uint32_t zr_code_patch_old[8], zr_code_patch_new[8];
+    unsigned zr_code_patch_count, zr_code_patch_applied;
+    QEMUTimer *zr_code_patch_timer;
+    QEMUTimer *zr_audio_dsp_timer;
+    uint64_t zr_audio_dsp_writes;
+    QEMUTimer *zr_mcu_timer;
+    qemu_irq zr_mcu_tx_irq, zr_mcu_rx_irq;
+    uint8_t zr_mcu_tx_frame[256];
+    unsigned zr_mcu_tx_pos;
+    uint8_t zr_mcu_rx_frame[256];
+    unsigned zr_mcu_rx_pos;
+    uint8_t zr_mcu_rx_queue[32][256];
+    int64_t zr_next_rtc_ns;
+    uint8_t zr_clock[14];
+    unsigned zr_mcu_rx_head, zr_mcu_rx_count;
+    unsigned zr_mcu_state;
+    int64_t zr_mcu_deadline_ns;
+    bool zr_mcu_tx_irq_raised, zr_mcu_rx_irq_raised;
+    bool zr_mcu_boot_seeded;
+    uint64_t zr_mcu_tx_frames, zr_mcu_rx_frames;
+    bool zr_sensor_selfdrive_model;
+    QEMUTimer *zr_sensor_selfdrive_timer;
+    bool zr_ui_english_model, zr_ui_english_applied;
+    QEMUTimer *zr_ui_english_timer;
+    bool zr_no_standby_model, zr_no_standby_rom_patched;
+    int64_t zr_no_standby_deadline_ns;
+    QEMUTimer *zr_no_standby_timer;
+    bool zr_lens_model;
+    bool zr_lens_af;
+    ZRLensAFState zr_lens_af_state;
+    uint8_t zr_lens_tx_buf[256];
+    bool zr_lens_attached;
+    bool zr_lens_rdy, zr_lens_req, zr_lens_awake, zr_lens_swap;
+    uint8_t zr_lens_hdr[8];
+    unsigned zr_lens_hdr_at;
+    uint16_t zr_lens_cmd;
+    uint64_t zr_lens_frames;
+    qemu_irq zr_lens_rdy_irq;
+    QEMUTimer *zr_lens_rdy_timer, *zr_lens_poll_timer;
+    /* A1: runtime lens reply overrides (zr-lens-replies) + command histogram */
+    unsigned zr_lens_ovr_n;
+    uint16_t zr_lens_ovr_code[16];
+    uint8_t zr_lens_ovr_len[16];
+    uint8_t zr_lens_ovr_bytes[16][64];
+    unsigned zr_lens_seen_n;
+    uint16_t zr_lens_seen_code[48];
+    uint32_t zr_lens_seen_cnt[48];
+    uint16_t zr_lens_seen_bytes[48];
+    /* ZR synthetic rear touch panel (I2C ch0 slave 0x55, EXT_INT_14 / INTID 69) */
+    bool zr_touch_model;
+    bool zr_nonstop_unknown;
+    uint64_t zr_unknown_count;
+    bool zr_touch_powered;
+    bool zr_touch_boot_pending;
+    bool zr_touch_booted;
+    bool zr_touch_int_low;
+    bool zr_touch_release_pending;
+    uint8_t zr_touch_pointer;
+    uint8_t zr_touch_regs[256];
+    unsigned zr_touch_fingers;
+    uint16_t zr_touch_x[2], zr_touch_y[2];
+    unsigned zr_touch_report_n, zr_touch_records_left;
+    uint16_t zr_touch_rx_x[2], zr_touch_rx_y[2];
+    uint64_t zr_touch_reports, zr_touch_boot_edges, zr_touch_dropped;
+    char *zr_touch_points;
+    qemu_irq zr_touch_irq;
+    qemu_irq zr_uart_irq[6];    /* UART0..2 RX 205+n, TX 208+n */
+    QEMUTimer *zr_touch_timer;
     uint32_t peripheral_pair[2];
     uint32_t general_dma[8][9];
     qemu_irq general_dma_irq[8];
@@ -414,7 +577,36 @@ struct NikonZ9State {
     uint32_t serial5_audio_samples[5][4];
     uint64_t serial5_audio_sample_updates, serial5_audio_sample_reads;
     unsigned serial5_pcm_phase[5];
+    /* serial5-pcm-selfdrive: virtual-time silence blocks (folds
+     * zr-qemu tools/zr/audio_pcm_input.py into C for free-running zrui) */
+    uint32_t serial5_pcm_rate[5];
+    uint64_t serial5_pcm_token[5], serial5_pcm_due_ns[5], serial5_pcm_auto_blocks;
+    bool serial5_pcm_source_clock; uint64_t serial5_pcm_media_ns, serial5_pcm_last_virtual_ns, serial5_pcm_media_frames, serial5_pcm_frame_ns, serial5_pcm_seen_frames, serial5_pcm_auto_frame_ns, serial5_pcm_encoded_pictures, serial5_pcm_seen_pictures, serial5_pcm_picture_ns;
+    bool event_period_from_encoder;
+    bool zr_extended_shutter_model;
+    uint64_t serial5_tx_token[5], serial5_tx_due_ns[5], serial5_tx_blocks[5];
+    QEMUTimer *serial5_pcm_timer;
     uint64_t serial5_pcm_blocks[5], serial5_pcm_words[5], serial5_pcm_irqs[5];
+    /* zr-audio-sim: synthetic microphone signal written into the selfdrive PCM
+     * blocks (zrui test aid for the audio meters; not a model of the codec) */
+    struct {
+        unsigned type;          /* ZR_AUDIO_SIM_* */
+        double level_db;        /* nominal peak level, dBFS */
+        double balance;         /* -1 = left only .. +1 = right only */
+        unsigned shift;         /* sample placement in the 32-bit word (8 = 24-bit MSB-aligned) */
+        uint64_t rng;
+        double ph[5][4];        /* oscillator phases per serial5 channel */
+        double env[5][2], target[5][2], tone_hz[5][2];
+        uint32_t seg_left[5], burst_left[5];
+        double pink[5][2][3];
+        int32_t peak[2];        /* last block peak per side, raw sample units */
+        /* zr-audio-meter: simulator peak in the serial5 RX data registers */
+        QEMUTimer *meter_timer;
+        bool meter_on;
+        double meter_db[2], hold_db[2];
+        int64_t hold_until[2];
+        uint64_t meter_writes;
+    } asim;
     qemu_irq clock_irq;
     uint32_t engine_config[3];
     uint32_t engine_hold[2], engine_bank[2];
@@ -450,6 +642,9 @@ struct NikonZ9State {
     uint32_t engine1548_overlay_control[2];
     uint32_t engine1548_aux_parameters[2][6];
     bool engine1548_scanout_model;
+    bool zr_display_layers_model;
+    uint32_t engine1548_last_l0_mask, engine1548_last_l1_mask;
+    unsigned engine1548_last_l1_sprites;
     QEMUTimer *engine1548_scanout_timer;
     QemuConsole *engine1548_console;
     qemu_irq engine1548_irq;
@@ -498,7 +693,9 @@ struct NikonZ9State {
     Ex7CaptureSurface capture_surfaces[64];
     uint64_t capture_pool_productions;
     int capture_thumbnail_pool_source;
-    bool capture_nv16_model, capture_nv16_requested, capture_nv16_failed;
+    bool capture_nv16_model, capture_nv16_requested, capture_nv16_failed, capture_nv16_zoom;
+    uint64_t capture_nv16_zoom_jobs, capture_nv16_zoom_previews;
+    bool engine1543_zoom_owned;
     uint64_t capture_nv16_requests, capture_nv16_jobs, capture_nv16_bytes;
     uint64_t capture_nv16_input_bytes, capture_nv16_cancels, capture_nv16_consumed151;
     uint64_t capture_nv16_y[3], capture_nv16_uv[3], capture_nv16_jpeg_consumed[3];
@@ -528,6 +725,9 @@ struct NikonZ9State {
     uint64_t raw_histogram_frames, raw_histogram_samples;
     unsigned raw_histogram_source;
     bool raw_histogram_luma;
+    bool raw_histogram_matrix_model, raw_histogram_matrix_model_known, raw_histogram_matrix;
+    unsigned raw_histogram_planes;
+    uint64_t raw_histogram_matrix_frames;
     bool video_yuv_output_events_model;
     bool video_source_end_model;
     bool video_secondary_isp_model;
@@ -587,8 +787,9 @@ struct NikonZ9State {
     } raw_admission_history[128];
     bool engine151_video_stream_model;
     bool video_peripheral_control_model, video_peripheral_pending;
-    bool wave5_model, wave5_busy, wave5_lossless_requested, wave5_realized;
+    bool wave5_model, wave5_busy, wave5_lossless_requested, wave5_realized, wave5_sync_completion, wave5_sync_explicit;
     bool wave5_host_codec_diagnostic;
+    bool wave5_decode_disabled;
     uint32_t wave5_irq_number;
     struct WlWave5State *wave5;
     bool video_raw_transport_model, video_raw_packet_owned, video_raw_frame_ready, video_raw_ring_latched;
@@ -624,6 +825,8 @@ struct NikonZ9State {
     bool video_backend_drain_model;
     bool video_backend_drain_requested[2], video_backend_drain_done[2];
     bool video_backend_locally_disabled[2];
+    bool engine152c_stream_stopping;   /* +8=0 written, frame on the input still running */
+    uint64_t engine152c_stream_last_frames, engine152c_stream_last_dropped;
     uint64_t video_backend_drain_requests[2], video_backend_drain_events[2], video_backend_drain_acks[2];
     bool video_backend_reject_valid, video_backend_reject_descriptor, video_backend_reject_active;
     bool video_backend_reject_owned, video_backend_reject_requested, video_backend_reject_done;
@@ -631,6 +834,7 @@ struct NikonZ9State {
     uint64_t video_backend_reject_value;
     uint32_t video_backend_reject_source_active, video_backend_reject_source_hold;
     uint32_t video_backend_reject_hold, video_backend_reject_pending;
+    uint64_t video_forced_stop_split;
     uint64_t video_forced_stop_requests, video_forced_stop_commands, video_forced_stop_cancelled_frames;
     bool video_stop_reject_valid, video_stop_reject_descriptor, video_stop_reject_route;
     uint32_t video_stop_reject_value, video_stop_reject_active, video_stop_reject_requested;
@@ -664,8 +868,12 @@ struct NikonZ9State {
     unsigned raw_pipeline_row;
     unsigned raw_pipeline_bank;
     uint64_t raw_pipeline_bank_written[2], raw_pipeline_batches, raw_pipeline_repeated_batches;
+    bool encoder_source_backpressure_model; uint64_t encoder_source_backpressure_waits;
+    bool video_companion_stream_model; uint64_t video_companion_stream_events, video_companion_stream_held; /* P10 */
+    bool raw_pipeline_prompt_retry_model; unsigned raw_pipeline_prompt_retries_left, raw_pipeline_prompt_owed; uint64_t raw_pipeline_prompt_retries, raw_pipeline_prompt_late_inputs, raw_pipeline_prompt_seen_ticks, raw_pipeline_prompt_seen_epoch;
     bool raw_pipeline_wait_bank;
     bool raw_pipeline_refill_notified;
+    uint64_t raw_pipeline_bank_writes, raw_pipeline_bank_write_ns, raw_pipeline_refill_requests, raw_pipeline_refill_ns; /* P10 diag */
     bool raw_pipeline_refill_ack_model;
     uint64_t raw_pipeline_refill_ack_events;
     uint8_t *raw_pipeline_cache[3];
@@ -743,6 +951,11 @@ struct NikonZ9State {
     uint64_t primary_d980_input_epoch, primary_d980_single_epoch, primary_d980_single_frames;
     uint64_t primary_d980_single_cancelled, primary_d980_single_requests;
     unsigned primary_d980_single_attempts;
+    /* R3D zoom live view (d980 mode2, c[10]=3): continuous RAW rows. */
+    bool r3d_zoom_live_disable, primary_d980_zoom_streaming;
+    unsigned primary_d980_zoom_index, primary_d980_zoom_rows_n;
+    uint64_t primary_d980_zoom_rows[8];
+    uint64_t primary_d980_zoom_frames, primary_d980_zoom_blocked, primary_d980_zoom_sessions;
     bool primary_d980_source_notify_model;
     uint64_t primary_d980_source_notifications;
     bool primary_d980_prepared_start_model, primary_d980_prepared;
@@ -756,6 +969,12 @@ struct NikonZ9State {
     bool engine15e2_deferred_input_model, engine15e2_deferred_failed;
     uint64_t engine15e2_deferred_waits, engine15e2_deferred_notifications;
     Ex7JPEGPort jpeg_ports[2];
+    /* nikon-z9-jpeg-decode.h: playback JPEG decode mode (+0 bit3) */
+    bool engine15e2_decode_disabled;
+    struct { bool active, started; unsigned stage; uint32_t width, height;
+             uint64_t jobs, errors; } jdec[2];
+    bool engine1542_playback_disabled;   /* nikon-expeed-playback-resize.h */
+    uint64_t engine1542_playback_jobs, engine1542_playback_histograms;
     bool engine15e2_alternate_bank_model;
     unsigned engine15e2_active_bank;
     uint32_t engine15e2_jpeg_pending, engine15e2_jpeg_core;
@@ -953,6 +1172,18 @@ struct NikonZ9State {
     uint64_t statistics_target;
     uint64_t statistics_records, statistics_cancelled;
     unsigned statistics_last_records;
+    /* zr-still-scene (P5.5): opt-in quiet LV scene (audio meter held per segment). */
+    bool zr_still_scene;
+    /* zr-photo-capture-model (P11): opt-in completions for the PHOTO still capture path. */
+    bool zr_photo_capture_model;
+    uint64_t zr_photo_stale_stops;
+    /* P11: delay of the still capture's single RAW frame (ms, 0 = default 1500). */
+    uint32_t zr_photo_capture_delay_ms;
+    uint64_t zr_photo_delayed_frames, zr_photo_unprepared_arms, zr_photo_refill_retries;
+    bool zr_photo_single_delayed;   /* P11: this armed 401e frame is the delayed still */
+    bool zr_mcu_photo_mode;         /* photo2: body-MCU mode selector is PHOTO (body[0x57] == 2) */
+    uint64_t zr_photo_stopped_clock_frames;
+    uint64_t raw_histogram_reads, aux_reads_by_window[3];
     uint32_t stream154c_config[3][0x400 / 4];
     bool stream154c_stop_model;
     uint64_t stream154c_stop_requests[3], stream154c_reset_commands[3];
@@ -965,7 +1196,25 @@ struct NikonZ9State {
     uint64_t raw_temporal_input_frames, raw_temporal_input_ns;
     uint64_t raw_temporal_dma_count, raw_temporal_dma_history[128][6];
     uint64_t primary_d980_cache_input_frame, video_raw_cache_input_frame;
+    /* P3 opt-in (ZR_SENSOR_GAIN env): sensor serial ch8 register shadow. */
+    uint8_t zr_sensor_tx[48];
+    unsigned zr_sensor_tx_len;
+    uint32_t zr_sensor_gain_code, zr_sensor_hcg, zr_sensor_gain_q16;
+    uint8_t zr_sensor_regs[0x10000];      /* P9: shadow of CMOS registers (ch8 PIO) */
+    bool zr_lv_ae_model;                  /* P9: functional LV statistics for AE */
+    unsigned statistics_black, statistics_white;
+    uint64_t lv_ae_frames, lv_ae_unmasked, lv_ae_kicks, lv_ae_idle;
+    bool lv_ae_armed;
+    double lv_ae_scale;
+    uint64_t zr_sensor_gain_epoch, video_raw_cache_gain_epoch;
     uint64_t video_secondary_sensor_input_frame, raw_pipeline_cache_input_frame[3];
+    ZrSceneState zr_scene;
+    ZrFaceDetectState zr_face_det;
+    ZrPdafState zr_pdaf;
+    bool zr_nor_lv_section_model, zr_nor_lv_section_framed;   /* nikon-zr-nor-lv-section.h */
+    QEMUTimer *zr_nor_lv_section_timer;
+    uint64_t primary_d980_cache_scene_epoch, video_raw_cache_scene_epoch;
+    uint64_t video_secondary_sensor_scene_epoch, raw_pipeline_cache_scene_epoch[3];
     uint64_t event_programmed_clock_ticks[15], event_programmed_clock_events[15];
     uint64_t event_programmed_clock_coalesced[15];
     uint32_t event_mask_1508;
@@ -1158,12 +1407,14 @@ struct NikonZ9State {
     bool dsp_motion_functional_model;
     bool dsp_correction_init_model;
     struct WlDspBootState *dsp_boot;
+    WlPreviewLut preview_luts[4];
+    uint64_t preview_requests, preview_scans;
     uint32_t core1b_config[0x44 / 4];
     uint64_t general_dma_fill[8];
     uint32_t i2c[4][11];
     uint8_t i2c_tx[4][16];
     unsigned i2c_tx_count[4];
-    uint8_t i2c_rx[4][16];
+    uint8_t i2c_rx[4][64];   /* 16-byte FIFO */
     unsigned i2c_rx_count[4], i2c_rx_head[4];
     uint8_t orientation_regs[0x32], orientation_pointer;
     uint64_t orientation_written;
@@ -1725,6 +1976,27 @@ static void provision_bus_windows(NikonZ9State *s)
                 if (group == 0 && entry >= 14) {
                     words[1] = UINT64_C(0xfe0000000);
                 }
+                /* Optional microSD (zr-sd-card=on): the SDHCI is bus master
+                 * 0xc (native 402eb120 -> 40ec1a7c(0xc, 0, va)); its first
+                 * aperture covers all work RAM so ADMA buffers (a1bfe5c00..)
+                 * translate to bus 0x40000000 + (va - 0xa00000000). Lab input,
+                 * mirrored by the static DMA alias in nikon-zr-sd.h. */
+                if (s->zr_sd_card && group == 12 && entry == 0) {
+                    words[1] = (UINT64_C(1) << 36) - MACHINE(s)->ram_size;
+                }
+                /* 402eb954 remaps four consecutive 512 MiB image-bank
+                 * windows in each direction (SW 144..147, 152..155,
+                 * 160..163 and 168..171). Give each even/odd pair the
+                 * same bus range, disjoint from work RAM and other pairs.
+                 * Existing MP4 reads use the fourth window (e.g. VA
+                 * 0x8b21aee90). With a 128 MiB span 40ec1894 rejects
+                 * that remap and the driver submits ADMA address zero. */
+                if (s->zr_sd_card && (group == 12 || group == 13) &&
+                    entry >= 8) {
+                    words[0] = UINT64_C(0x80000000) +
+                               ((entry - 8) / 2) * UINT64_C(0x20000000);
+                    words[1] = UINT64_C(0xfe0000000); /* -512 MiB */
+                }
                 if (group == 16) {
                     words[0] = 0x80000000;
                     words[1] = UINT64_C(0xfc0000000); /* 1 GiB aperture */
@@ -1755,6 +2027,10 @@ static uint64_t *bus_window(NikonZ9State *s, hwaddr addr, unsigned size)
     }
     return NULL;
 }
+
+static void zr_sd_dma_update(NikonZ9State *s);
+static bool zr_sdf_present(NikonZ9State *s);
+static bool zr_cfe_absent(NikonZ9State *s);
 
 static uint64_t *bus_control(NikonZ9State *s, hwaddr addr, unsigned size)
 {
@@ -1797,6 +2073,19 @@ static void unknown_access(NikonZ9State *s, hwaddr addr, uint64_t value,
         expeed_register_image_read(&s->snapshot_register_image, addr, size)) {
         return;
     }
+    if (s->zr_nonstop_unknown) {
+        if (s->zr_unknown_count < 32) {
+            CPUState *cs = current_cpu;
+            fprintf(stderr, "Z9_UNKNOWN cpu=%d pc=0x%" PRIx64
+                    " %s addr=0x%" HWADDR_PRIx " size=%u value=0x%" PRIx64
+                    " (nonstop)\n",
+                    cs ? cs->cpu_index : -1,
+                    cs ? ARM_CPU(cs)->env.pc : 0,
+                    write ? "write" : "read", addr, size, value);
+        }
+        s->zr_unknown_count++;
+        return;
+    }
     if (!s->stopped_unknown) {
         CPUState *cs = current_cpu;
         fprintf(stderr, "Z9_UNKNOWN cpu=%d pc=0x%" PRIx64
@@ -1820,6 +2109,65 @@ static void unknown_access(NikonZ9State *s, hwaddr addr, uint64_t value,
 /* Functional controller contract recovered from the original copied helper.
  * 1 us command and 200 us media latency are explicit simulation choices.
  * Unsupported commands/registers still reach the board's strict stop. */
+/* record: "ZNOR" u32 kind (0 erase, 1 program) u32 offset u32 length [length data bytes] */
+static void nor_persist_append(NikonZ9State *s, uint32_t kind, uint32_t offset,
+                               uint32_t length, const uint8_t *data)
+{
+    if (!s->nor_persist_path) {
+        return;
+    }
+    FILE *f = fopen(s->nor_persist_path, "ab");
+    if (!f) {
+        error_report("WL_ZR_NOR_PERSIST: cannot append %s", s->nor_persist_path);
+        exit(1);
+    }
+    uint32_t hdr[4] = { 0x524f4e5a, kind, offset, length };
+    bool ok = fwrite(hdr, sizeof(hdr), 1, f) == 1 &&
+              (!data || fwrite(data, length, 1, f) == 1);
+    ok = (fclose(f) == 0) && ok;
+    if (!ok) {
+        error_report("WL_ZR_NOR_PERSIST: write failed %s", s->nor_persist_path);
+        exit(1);
+    }
+}
+
+static void nor_persist_replay(void *opaque)
+{
+    NikonZ9State *s = opaque;
+    uint8_t *media = memory_region_get_ram_ptr(&s->image_ram);
+    FILE *f = fopen(s->nor_persist_path, "rb");
+    uint32_t hdr[4];
+    uint8_t buf[256];
+    if (!f) {
+        fprintf(stderr, "Z9_NOR persist %s: no log, nothing replayed\n", s->nor_persist_path);
+        return;
+    }
+    while (fread(hdr, sizeof(hdr), 1, f) == 1) {
+        uint32_t kind = hdr[1], offset = hdr[2], length = hdr[3];
+        if (hdr[0] != 0x524f4e5a || kind > 1 || !length || offset > 128 * MiB - length ||
+            (kind == 1 && length > sizeof(buf))) {
+            error_report("WL_ZR_NOR_PERSIST: corrupt log %s", s->nor_persist_path);
+            exit(1);
+        }
+        if (kind == 0) {
+            memset(media + offset, 0xff, length);
+        } else {
+            if (fread(buf, length, 1, f) != 1) {
+                error_report("WL_ZR_NOR_PERSIST: truncated log %s", s->nor_persist_path);
+                exit(1);
+            }
+            for (uint32_t i = 0; i < length; i++) {
+                media[offset + i] &= buf[i];
+            }
+        }
+        memory_region_set_dirty(&s->image_ram, offset, length);
+        s->nor_persist_replayed++;
+    }
+    fclose(f);
+    fprintf(stderr, "Z9_NOR persist %s: replayed %" PRIu64 " records\n",
+            s->nor_persist_path, s->nor_persist_replayed);
+}
+
 static void nor_media_complete(void *opaque)
 {
     NikonZ9State *s = opaque;
@@ -1827,6 +2175,7 @@ static void nor_media_complete(void *opaque)
     if (s->nor_erase_length) {
         memset(media + s->nor_offset, 0xff, s->nor_erase_length);
         memory_region_set_dirty(&s->image_ram, s->nor_offset, s->nor_erase_length);
+        nor_persist_append(s, 0, s->nor_offset, s->nor_erase_length, NULL);
         s->nor_erases++;
         s->nor_bytes += s->nor_erase_length;
         s->nor_erase_length = 0;
@@ -1835,6 +2184,7 @@ static void nor_media_complete(void *opaque)
             media[s->nor_offset + i] &= s->nor_program[i];
         }
         memory_region_set_dirty(&s->image_ram, s->nor_offset, s->nor_length);
+        nor_persist_append(s, 1, s->nor_offset, s->nor_length, s->nor_program);
         s->nor_programs++;
         s->nor_bytes += s->nor_length;
         s->nor_program_active = false;
@@ -2065,7 +2415,11 @@ static bool graphics_color_range(uint32_t address, unsigned count,
 
 static bool graphics_color_ready(Z9Graphics *g)
 {
-    if (g->config48[0x200] == 0) {
+    /* Playback (ZR C2.00 image draw into the planar YUV overlay) writes
+     * 48/200 = 8: flag8 alone, no LUT/matrix stage. Functional: treat it
+     * like 0 (pass-through); before, the value faulted the graphics ring
+     * and the playback screen never appeared. */
+    if ((g->config48[0x200] & 7) == 0) {
         return true;
     }
     if (g->config48[0x200] != 15 || !g->color_matrix_valid || !g->color_offset_valid) {
@@ -2096,7 +2450,7 @@ static void graphics_color_pixel(Z9Graphics *g, const uint8_t *in, uint8_t *out)
         2560, 2816, 3072, 3328, 3584, 3840, 4096,
     };
     memcpy(out, in, 4);
-    if (!g->config48[0x200]) {
+    if (!(g->config48[0x200] & 7)) {
         return;
     }
     for (unsigned c = 0; c < 3; c++) {
@@ -2115,6 +2469,13 @@ static void graphics_color_pixel(Z9Graphics *g, const uint8_t *in, uint8_t *out)
                        (v - knots[segment]) / (knots[segment + 1] - knots[segment]);
         out[c] = MIN(255, MAX(0, (int)floor(value / 16.0 + 0.5)));
     }
+}
+
+static bool graphics_grid_param(const Z9Graphics *g, unsigned reg, uint32_t value)
+{
+    /* UV address precedes format in the packet. Validate the pair at draw. */
+    return g->image_pending && ((reg == 0x4b4 && value == 0x71) ||
+           (reg == 0x4b8 && value >= 0x40000000 && !(value & 3)));
 }
 
 static bool graphics_image48(unsigned reg, uint32_t value)
@@ -2152,7 +2513,7 @@ static bool graphics_image48(unsigned reg, uint32_t value)
     case 0x482: case 0x4d2: case 0x485: case 0x4d5: case 0x730:
     case 0x731: case 0x740: case 0x741: case 0x742: case 0x743:
         return value == 0;
-    case 0x200: return value == 0 || value == 15;
+    case 0x200: return value == 0 || value == 8 || value == 15;
     default: return false;
     }
 }
@@ -2435,6 +2796,58 @@ static bool graphics_render_yuva(NikonZ9State *s, const Z9ImageInput *in, bool o
     return true;
 }
 
+/* ZR C2.00 playback grid: decoded JPEG parent textures are 640x360 or 160x120 NV16.
+ * Decode the parent first: the observed 538x360 child starts on odd x=51
+ * and shares chroma with x=50. Reuse normal RGBA crop/affine filtering.
+ * Conversion before filtering is a model choice, not measured precision. */
+static unsigned graphics_grid_plane(uint32_t layout)
+{
+    /* Stock 2x2 movie and PB55 3x2 embedded photo thumbnail captures. */
+    switch (layout) {
+    case 0x01680280: return 640u * 360u;
+    case 0x007800a0: return 160u * 120u;
+    default: return 0;
+    }
+}
+
+static bool graphics_grid_nv16(NikonZ9State *s, uint64_t y, uint64_t dst,
+                               uint64_t dst_bytes, uint8_t *rgba)
+{
+    Z9Graphics *g = &s->graphics;
+    const uint32_t *r = g->config48;
+    static const uint32_t inverse[] = {
+        0x100, 0, 0x167, 0x100, 0x7a8, 0x749, 0x100, 0x1c6, 0,
+    };
+    uint64_t uv;
+    unsigned plane = graphics_grid_plane(r[0x4b3]);
+    if (!plane || r[0x4b7] != 1 ||
+        r[0x21] != 0x05000003 || r[0x2a] != UINT32_MAX ||
+        r[0x2b] != UINT32_MAX || r[0x200] != 0 ||
+        r[0x900] != 0x4e4e0002 || !g->yuv_inverse_valid ||
+        memcmp(r + 0x911, inverse, sizeof(inverse)) ||
+        (uint64_t)r[0x4b2] + plane != r[0x4b8] ||
+        !graphics_dma_address(s, r[0x4b8], plane, &uv) ||
+        graphics_spans_overlap(y, plane, uv, plane) ||
+        graphics_spans_overlap(dst, dst_bytes, uv, plane)) {
+        return false;
+    }
+    g_autofree uint8_t *planes = g_try_malloc(2 * plane);
+    if (!planes) {
+        return false;
+    }
+    cpu_physical_memory_read(y, planes, plane);
+    cpu_physical_memory_read(uv, planes + plane, plane);
+    for (unsigned i = 0; i < plane; i += 2) {
+        const uint8_t packed[] = {planes[i], planes[i + 1],
+                                  planes[plane + i], planes[plane + i + 1]};
+        const uint8_t alpha[] = {255, 255};
+        uint8_t pair[2][4];
+        graphics_yuv_decode(g, packed, alpha, pair);
+        memcpy(rgba + 4 * i, pair, sizeof(pair));
+    }
+    return true;
+}
+
 static bool graphics_render_image(NikonZ9State *s)
 {
     /* Opt-in functional implementation, not a reconstruction of the GV380T
@@ -2446,6 +2859,7 @@ static bool graphics_render_image(NikonZ9State *s)
     static const uint32_t over_coeff[8] = {0, 0x81100, 0, 0x81100, 0, 0x81100, 1, 0x80100};
     bool over = !memcmp(&g->config48[0x780], over_coeff, sizeof(over_coeff));
     bool a8 = g->config48[0x4b4] == 0x21;
+    bool nv16 = g->config48[0x4b4] == 0x71;
     bool planar = (g->config48[0x21] & 0xffff) == 0x71;
     bool yuva = planar || (g->config48[0x21] & 0xffff) == 0x72;
     /* Native image STENCIL selects alpha coverage for RGBA as well as A8. */
@@ -2465,6 +2879,7 @@ static bool graphics_render_image(NikonZ9State *s)
     unsigned x1 = g->config47[0xe1] >> 16, y1 = g->config47[0xe1] & 0xffff;
     uint64_t src_offset = (uint64_t)source_y * src_stride + source_x * source_bpp;
     uint64_t src_bytes = src_offset + (uint64_t)(height - 1) * src_stride + width * source_bpp;
+    uint64_t dma_bytes = nv16 ? graphics_grid_plane(g->config48[0x4b3]) : src_bytes;
     unsigned surface_height;
     if (!graphics_surface_height(g, g->image_control[0], y0, y1, &surface_height)) {
         return false;
@@ -2496,10 +2911,12 @@ static bool graphics_render_image(NikonZ9State *s)
         g->config48[0x620] != 0 || g->config48[0x640] != 0 ||
         m[6] != 0 || m[7] != 0 || m[8] != 1 || fabs(determinant) < 1e-8 ||
         (!over && memcmp(&g->config48[0x780], src_coeff, sizeof(src_coeff))) ||
-        (!a8 && g->config48[0x4b4] != 3) || (!yuva && (g->config48[0x21] & 0xffff) != 3) ||
+        (!a8 && !nv16 && g->config48[0x4b4] != 3) || (!yuva && (g->config48[0x21] & 0xffff) != 3) ||
         g->config48[0x23] != g->config48[0x21] || g->config48[0x20] != g->config48[0x22] ||
         g->config48[0x4c0] != 0x101 || g->config48[0x4c2] != 1 ||
-        g->config48[0x350] != 0 || g->config48[0x4b8] != 0 ||
+        g->config48[0x350] != 0 || (!nv16 && g->config48[0x4b8] != 0) ||
+        (nv16 && (yuva || stencil || over || !dma_bytes ||
+                  src_bytes > 4 * dma_bytes)) ||
         g->config48[0x4c4] != ((source_x + width - 1) << 16 | (source_y + height - 1)) ||
         g->config47[0x72] != width || g->config47[0x73] != height ||
         g->config47[0xdf] != 1 || x0 > x1 || y0 > y1 ||
@@ -2507,9 +2924,9 @@ static bool graphics_render_image(NikonZ9State *s)
         src_stride < (source_x + width) * source_bpp || (g->config48[0x4b3] >> 16) < source_y + height ||
         dst_stride < (x1 + 1) * target_bpp || g->config48[0x4b7] > 1 ||
         src_bytes > 64 * MiB || dst_bytes > 64 * MiB ||
-        !graphics_dma_address(s, g->config48[0x4b2], src_bytes, &src) ||
+        !graphics_dma_address(s, g->config48[0x4b2], dma_bytes, &src) ||
         (!yuva && (!graphics_dma_address(s, g->config48[0x20], dst_bytes, &dst) ||
-         graphics_spans_overlap(src, src_bytes, dst, dst_bytes)))) {
+         graphics_spans_overlap(src, dma_bytes, dst, dst_bytes)))) {
         return false;
     }
     uint8_t paint[4] = {255, 255, 255, 255};
@@ -2525,11 +2942,17 @@ static bool graphics_render_image(NikonZ9State *s)
         }
         graphics_color_pixel(g, rgba, paint);
     }
-    g_autofree uint8_t *source = g_try_malloc(src_bytes);
+    g_autofree uint8_t *source = g_try_malloc(nv16 ? 4 * dma_bytes : src_bytes);
     if (!source) {
         return false;
     }
-    cpu_physical_memory_read(src, source, src_bytes);
+    if (nv16) {
+        if (!graphics_grid_nv16(s, src, dst, dst_bytes, source)) {
+            return false;
+        }
+    } else {
+        cpu_physical_memory_read(src, source, src_bytes);
+    }
     Z9ImageInput input = {
         /* 402129d0 emits child origin/end from image+10/+14 and parent
          * pitch/height from its texture. Geometry remains child-relative;
@@ -2575,7 +2998,7 @@ static bool graphics_render_image(NikonZ9State *s)
             " target=%" PRIx64 " size=%ux%u pixels=%" PRIu64
             " blend=%s color=%x source_format=%s mode=%s target_format=%s filter=%u; functional affine image model, no measured timing\n",
             g->image_jobs, src, dst, width, height, pixels, over ? "SRC_OVER" : "SRC",
-            g->config48[0x200], a8 ? "A8" : "RGBA8888", stencil ? "STENCIL" : "NORMAL",
+            g->config48[0x200], nv16 ? "NV16" : a8 ? "A8" : "RGBA8888", stencil ? "STENCIL" : "NORMAL",
             planar ? "Y+UV" : yuva ? "YYUV+A" : "RGBA8888", input.filter);
     return true;
 }
@@ -3882,7 +4305,8 @@ static bool graphics_commit(NikonZ9State *s)
         } else if (graphics_init48(reg, g->payload[0]) ||
                    (s->graphics_image_model &&
                     object_dynamic_cast(OBJECT(s), MACHINE_TYPE_NAME("nikon-zr-lab")) &&
-                    (((reg == 0x351 || reg == 0x7f0 || reg == 0x790 || reg == 0x4c2) &&
+                    (graphics_grid_param(g, reg, g->payload[0]) ||
+                     ((reg == 0x351 || reg == 0x7f0 || reg == 0x790 || reg == 0x4c2) &&
                       g->payload[0] == 0) || (reg == 0x710 && g->payload[0] == 0x40000201) ||
                      (reg == 0x71a && g->payload[0] == 1))) ||
                    (s->graphics_clear_model &&
@@ -5137,9 +5561,11 @@ static bool engine1548_scanout_fetch(NikonZ9State *s)
                      (uint64_t)s->engine1548_addresses[1][2 + bank][1] << 32;
     uint64_t alpha = l[0x100 / 4] | (uint64_t)l[0x104 / 4] << 32;
     uint64_t count = (uint64_t)width * height;
+    uint32_t l0_mask = l[0x240 / 4] & 0x3ffu;
+    bool l0_ok = s->zr_display_layers_model ? ((l0_mask & 1u) != 0) : (l[0x240 / 4] == 1);
     if (!s->engine1548_console || !width || !height || (width & 1) ||
         width > 8192 || height > 8192 || count * 3 > 16 * MiB ||
-        l[0x240 / 4] != 1 || l[0x200 / 4] ||
+        !l0_ok || l[0x200 / 4] ||
         l[0x180 / 4] != width * 2 || l[0x1c0 / 4] != width ||
         color >> 34 != 3 || alpha >> 34 != 3) {
         return false;
@@ -5204,6 +5630,19 @@ static bool engine1548_scanout_fetch(NikonZ9State *s)
             }
         }
     }
+    const uint8_t *preview_grid = NULL;
+    if (video) {
+        for (unsigned i = 0; i < ARRAY_SIZE(s->preview_luts); i++) {
+            WlPreviewLut *lut = &s->preview_luts[i];
+            if (lut->y == video_y && lut->uv == video_uv &&
+                lut->pitch == video_stride && lut->width == video_width &&
+                lut->height == video_height && s->raw_pipeline_frames - lut->frame <= 4) {
+                preview_grid = lut->data;
+                s->preview_scans++;
+                break;
+            }
+        }
+    }
     int matrix[9];
     for (unsigned row = 0; row < 3; row++) {
         uint32_t word = s->engine1548_small_triplets[1][12 + row];
@@ -5231,6 +5670,9 @@ static bool engine1548_scanout_fetch(NikonZ9State *s)
                 background[0] = CLAMP(vy + ((359 * vv + 128) >> 8), 0, 255);
                 background[1] = CLAMP(vy - ((88 * vu + 183 * vv + 128) >> 8), 0, 255);
                 background[2] = CLAMP(vy + ((454 * vu + 128) >> 8), 0, 255);
+                if (preview_grid) {
+                    preview_apply(preview_grid, background);
+                }
             }
             /* Exact endpoint identities of the existing straight-alpha
              * equation. Keep every DMA read, bound check, tick and IRQ; only
@@ -5255,6 +5697,143 @@ static bool engine1548_scanout_fetch(NikonZ9State *s)
             out[x] = pixel;
         }
     }
+    /* Item 8 (zr-display-layers-model): composite extra Layer 0 slots 1..9 (YYUV+A) */
+    if (s->zr_display_layers_model && (l0_mask & ~1u)) {
+        for (unsigned k = 1; k < 10; k++) {
+            if (!(l0_mask & (1u << k))) { continue; }
+            unsigned sw = l[k] & 0x7fffu, sh = (l[k] >> 16) & 0x7fffu;
+            unsigned sx = l[0x200 / 4 + k] & 0x7fffu, sy = (l[0x200 / 4 + k] >> 16) & 0x7fffu;
+            unsigned cstride = l[0x180 / 4 + k], astride = l[0x1c0 / 4 + k];
+            uint64_t caddr = l[(0x80 + (k - 1) * 8) / 4] | ((uint64_t)l[(0x84 + (k - 1) * 8) / 4] << 32);
+            uint64_t aaddr = l[(0x100 + k * 8) / 4] | ((uint64_t)l[(0x104 + k * 8) / 4] << 32);
+            if (!sw || !sh || (sw & 1) || cstride < sw * 2 || astride < sw ||
+                sx >= width || sy >= height || (caddr >> 34) != 3 || (aaddr >> 34) != 3) { continue; }
+            caddr -= UINT64_C(0x400000000); aaddr -= UINT64_C(0x400000000);
+            size_t cbytes = (size_t)cstride * sh, abytes = (size_t)astride * sh;
+            if (cbytes > 8 * MiB || abytes > 4 * MiB ||
+                !dma_ram_range(s, caddr, cbytes) || !dma_ram_range(s, aaddr, abytes)) { continue; }
+            g_autofree uint8_t *cbuf = g_malloc(cbytes);
+            g_autofree uint8_t *abuf = g_malloc(abytes);
+            if (address_space_read(&address_space_memory, caddr, MEMTXATTRS_UNSPECIFIED, cbuf, cbytes) != MEMTX_OK ||
+                address_space_read(&address_space_memory, aaddr, MEMTXATTRS_UNSPECIFIED, abuf, abytes) != MEMTX_OK) {
+                continue;
+            }
+            unsigned dw = MIN(sw, width - sx), dh = MIN(sh, height - sy);
+            for (unsigned py = 0; py < dh; py++) {
+                uint32_t *out = (uint32_t *)(surface_data(surface) + (sy + py) * surface_stride(surface));
+                const uint8_t *crow = cbuf + (size_t)py * cstride;
+                const uint8_t *arow = abuf + (size_t)py * astride;
+                for (unsigned px = 0; px < dw; px++) {
+                    unsigned a = arow[px];
+                    if (!a) { continue; }
+                    unsigned pair = px & ~1u;
+                    int yv = crow[pair * 2 + (px & 1)];
+                    int cb = crow[pair * 2 + 2] - 128;
+                    int cr = crow[pair * 2 + 3] - 128;
+                    uint32_t bg = out[sx + px];
+                    int bg_rgb[3] = { (int)((bg >> 16) & 0xff), (int)((bg >> 8) & 0xff), (int)(bg & 0xff) };
+                    uint32_t pixel = 0xff000000u;
+                    for (unsigned row = 0; row < 3; row++) {
+                        int val = (yv * matrix[row * 3] + cb * matrix[row * 3 + 1] + cr * matrix[row * 3 + 2]) >> 8;
+                        val = CLAMP(val, 0, 255);
+                        if (a != 255) {
+                            val = (val * (int)a + bg_rgb[row] * (255 - (int)a) + 127) / 255;
+                        }
+                        pixel |= (uint32_t)val << (16 - row * 8);
+                    }
+                    out[sx + px] = pixel;
+                }
+            }
+        }
+    }
+    s->engine1548_last_l0_mask = l0_mask;
+    s->engine1548_last_l1_mask = (s->engine1548_subunit_control[1][1] & 1u)
+        ? (s->engine1548_layer_fields[1][1][0x240 / 4] & 0x3ffu) : 0;
+    s->engine1548_last_l1_sprites = 0;
+    /* Composite engine1548 unit 1 layer 1 (up to 10 hardware overlay sprites:
+     * AF focus frame, pinpoint box, wide-area frame, face/eye detection boxes).
+     * Active slot mask is l1[0x240/4], sizes l1[k], positions l1[0x200/4+k],
+     * strides l1[0x180/4+k], base addrs slot0=addresses[1][6+bank] / slot1..9=l1[0x80+8*(k-1)]. */
+    if ((s->engine1548_subunit_control[1][1] & 1u) &&
+        (s->engine1548_layer_fields[1][1][0x240 / 4] & 0x3ffu)) {
+        uint32_t *l1 = s->engine1548_layer_fields[1][1];
+        uint32_t mask1 = l1[0x240 / 4] & 0x3ffu;
+        unsigned clut_off = ((l1[0x290 / 4] >> 8) & 1u) ? (0x3400 / 4) : (0x3000 / 4);
+        if (s->engine1548_coefficients[1][clut_off + 1] == 0 &&
+            s->engine1548_coefficients[1][(clut_off ^ (0x400 / 4)) + 1] != 0) {
+            clut_off ^= (0x400 / 4);
+        }
+        for (unsigned k = 0; k < 10; k++) {
+            if (!(mask1 & (1u << k))) {
+                continue;
+            }
+            unsigned sw = l1[k] & 0x7fffu;
+            unsigned sh = (l1[k] >> 16) & 0x7fffu;
+            unsigned sx = l1[0x200 / 4 + k] & 0x7fffu;
+            unsigned sy = (l1[0x200 / 4 + k] >> 16) & 0x7fffu;
+            unsigned sstride = l1[0x180 / 4 + k];
+            unsigned bank1 = l1[0x290 / 4] & 3u;
+            uint64_t saddr = (k == 0)
+                ? (s->engine1548_addresses[1][6 + bank1][0] |
+                   ((uint64_t)s->engine1548_addresses[1][6 + bank1][1] << 32))
+                : (l1[(0x80 + (k - 1) * 8) / 4] |
+                   ((uint64_t)l1[(0x84 + (k - 1) * 8) / 4] << 32));
+            if (k == 0 && (saddr >> 34) != 3 && bank1 != 0) {
+                saddr = s->engine1548_addresses[1][6][0] |
+                        ((uint64_t)s->engine1548_addresses[1][6][1] << 32);
+            }
+            if (!sw || !sh || sstride < sw || sstride > 8192 ||
+                sx >= width || sy >= height || (saddr >> 34) != 3) {
+                continue;
+            }
+            saddr -= UINT64_C(0x400000000);
+            size_t sbytes = (size_t)sstride * sh;
+            if (sbytes > 4 * MiB || !dma_ram_range(s, saddr, sbytes)) {
+                continue;
+            }
+            g_autofree uint8_t *sbuf = g_malloc(sbytes);
+            if (address_space_read(&address_space_memory, saddr,
+                                   MEMTXATTRS_UNSPECIFIED, sbuf, sbytes) != MEMTX_OK) {
+                continue;
+            }
+            unsigned draw_w = MIN(sw, width - sx);
+            unsigned draw_h = MIN(sh, height - sy);
+            s->engine1548_last_l1_sprites++;
+            for (unsigned py = 0; py < draw_h; py++) {
+                uint32_t *out = (uint32_t *)(surface_data(surface) +
+                                             (sy + py) * surface_stride(surface));
+                const uint8_t *row = sbuf + (size_t)py * sstride;
+                for (unsigned px = 0; px < draw_w; px++) {
+                    uint8_t idx = row[px];
+                    if (!idx) {
+                        continue;
+                    }
+                    uint32_t ce = s->engine1548_coefficients[1][clut_off + idx];
+                    uint32_t rgb = 0xffff2020u;
+                    if (ce) {
+                        /* Milbeaut DISP CLUT: (A << 24) | (Y << 16) | (Cb << 8) | Cr.
+                         * Alpha is 7-bit (0x80 = opaque); 24-bit entries leave A=0 (opaque). */
+                        int cy = (ce >> 16) & 0xff;
+                        int cb = ((ce >> 8) & 0xff) - 128;
+                        int cr = (ce & 0xff) - 128;
+                        unsigned ca = (ce >> 24) & 0xff;
+                        ca = (ca == 0 || ca >= 128) ? 255u : (ca * 2u);
+                        int r = CLAMP(cy + ((359 * cr + 128) >> 8), 0, 255);
+                        int g = CLAMP(cy - ((88 * cb + 183 * cr + 128) >> 8), 0, 255);
+                        int b = CLAMP(cy + ((454 * cb + 128) >> 8), 0, 255);
+                        if (ca < 255) {
+                            uint32_t bg = out[sx + px];
+                            r = (r * (int)ca + (int)((bg >> 16) & 0xff) * (255 - (int)ca) + 127) / 255;
+                            g = (g * (int)ca + (int)((bg >> 8) & 0xff) * (255 - (int)ca) + 127) / 255;
+                            b = (b * (int)ca + (int)(bg & 0xff) * (255 - (int)ca) + 127) / 255;
+                        }
+                        rgb = 0xff000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+                    }
+                    out[sx + px] = rgb;
+                }
+            }
+        }
+    }
     s->engine1548_scanout_color = color;
     s->engine1548_scanout_alpha = alpha;
     s->engine1548_scanout_width = width;
@@ -5268,6 +5847,35 @@ static bool engine1548_scanout_fetch(NikonZ9State *s)
         s->engine1548_video_uv = video_uv;
     }
     s->engine1548_layer_request[1][0] = 0;
+    s->engine1548_layer_request[1][1] = 0;
+    /* ZR live tool: stream the composed 1280x800 frame to a file every tick
+     * (env ZR_SCANOUT_LIVE), so a frontend reads frames from disk instead of
+     * QMP screendumps or the harness's settle-PPM. Host-side only; nothing the
+     * guest observes changes. Written as a binary PPM via tmp+rename. */
+    {
+        const char *live = getenv("ZR_SCANOUT_LIVE");
+        if (live) {
+            g_autofree char *tmp = g_strdup_printf("%s.tmp", live);
+            FILE *lf = fopen(tmp, "wb");
+            if (lf) {
+                g_autofree uint8_t *rgb = g_malloc((size_t)width * 3);
+                fprintf(lf, "P6\n%u %u\n255\n", width, height);
+                for (unsigned yy = 0; yy < height; yy++) {
+                    const uint32_t *row =
+                        (const uint32_t *)(surface_data(surface) +
+                                           yy * surface_stride(surface));
+                    for (unsigned xx = 0; xx < width; xx++) {
+                        rgb[xx * 3] = row[xx] >> 16;
+                        rgb[xx * 3 + 1] = row[xx] >> 8;
+                        rgb[xx * 3 + 2] = row[xx];
+                    }
+                    fwrite(rgb, 3, width, lf);
+                }
+                fclose(lf);
+                rename(tmp, live);
+            }
+        }
+    }
     dpy_gfx_update(s->engine1548_console, 0, 0, width, height);
     return true;
 }
@@ -5305,7 +5913,8 @@ static char *get_engine1548_scanout_state(Object *obj, Error **errp)
         ",\"acks\":%" PRIu64 ",\"width\":%u,\"height\":%u,\"color\":%" PRIu64
         ",\"alpha\":%" PRIu64 ",\"pending\":%u,\"mask\":%u,\"unit\":1,\"layer\":0,"
         "\"requested_bank\":%u,\"scanned_bank\":%u,\"last_frame_has_video\":%s,"
-        "\"video_frames\":%" PRIu64 ",\"video_y\":%" PRIu64 ",\"video_uv\":%" PRIu64 "}",
+        "\"video_frames\":%" PRIu64 ",\"video_y\":%" PRIu64 ",\"video_uv\":%" PRIu64
+        ",\"layer0_mask\":%u,\"layer1_mask\":%u,\"layer1_sprites\":%u}",
         s->engine1548_scanout_model ? "true" : "false",
         engine1548_scanout_active(s) ? "true" : "false",
         s->engine1548_scanout_ticks, s->engine1548_scanout_frames, s->engine1548_scanout_acks,
@@ -5314,7 +5923,8 @@ static char *get_engine1548_scanout_state(Object *obj, Error **errp)
         s->engine1548_pending[1][0], s->engine1548_fields[1][0x210 / 4],
         (s->engine1548_requested_bank[1] >> 8) & 3, s->engine1548_scanned_bank,
         s->engine1548_last_frame_has_video ? "true" : "false",
-        s->engine1548_video_frames, s->engine1548_video_y, s->engine1548_video_uv);
+        s->engine1548_video_frames, s->engine1548_video_y, s->engine1548_video_uv,
+        s->engine1548_last_l0_mask, s->engine1548_last_l1_mask, s->engine1548_last_l1_sprites);
 }
 
 static bool engine1548_control_write(NikonZ9State *s, hwaddr addr,
@@ -6003,6 +6613,8 @@ static bool orientation_transfer(NikonZ9State *s, unsigned ch)
         if (!n) {
             return false;
         }
+        fprintf(stderr, "ZR_TOUCH i2c write ch=%u addr=0x%x n=%u b0=0x%02x b1=0x%02x\n",
+                ch, r[2], n, s->i2c_tx[ch][0], n > 1 ? s->i2c_tx[ch][1] : 0);
         unsigned start = s->i2c_tx[ch][0];
         if (start >= sizeof(s->orientation_regs) || start + n - 1 > sizeof(s->orientation_regs)) {
             return false;
@@ -6199,7 +6811,8 @@ static bool i2c_read(NikonZ9State *s, hwaddr addr, unsigned size, uint64_t *valu
     }
     if (((s->orientation_fixture && ch == 3 && s->i2c[ch][2] == 0x1d) ||
          (zr_orientation_enabled(s) && ch == 3 && s->i2c[ch][2] == 0x68) ||
-         (zr_lcd_control_enabled(s) && ch == 0 && s->i2c[ch][2] == 0x11)) &&
+         (zr_lcd_control_enabled(s) && ch == 0 && s->i2c[ch][2] == 0x11) ||
+         (s->zr_touch_model && ch == 2 && s->i2c[ch][2] == 0x48)) &&
         (off == 0x24 || off == 0x28)) {
         *value = 0; /* diagnostic write-only readback assumption for native ISR */
         return true;
@@ -6217,6 +6830,8 @@ static bool i2c_read(NikonZ9State *s, hwaddr addr, unsigned size, uint64_t *valu
     }
     return true;
 }
+
+static bool zr_touch_transfer(NikonZ9State *s, unsigned ch);
 
 static bool i2c_write(NikonZ9State *s, hwaddr addr, uint64_t value, unsigned size)
 {
@@ -6245,13 +6860,18 @@ static bool i2c_write(NikonZ9State *s, hwaddr addr, uint64_t value, unsigned siz
         if (value > ((r[0] & 4) ? 0x7f : 0x3ff) ||
             (((r[0] & 0x23) == 0x23) &&
              !(s->orientation_fixture && ch == 3 && value == 0x1d) &&
-             !(zr_orientation_enabled(s) && ch == 3 && value == 0x68))) {
+             !(zr_orientation_enabled(s) && ch == 3 && value == 0x68) &&
+             !(s->zr_touch_model && ch == 2 && value == 0x48))) {
             return false; /* bit5 RX supported only for the provided peer */
         }
         r[2] = value;
         if (r[0] & 2) {
             if (zr_lcd_control_enabled(s) && ch == 0 && value == 0x11) {
                 if (!zr_lcd_control_transfer(s, ch)) {
+                    return false;
+                }
+            } else if (s->zr_touch_model && ch == 2 && value == 0x48) {
+                if (!zr_touch_transfer(s, ch)) {
                     return false;
                 }
             } else if (s->orientation_fixture && ch == 3 && value == 0x1d) {
@@ -6350,20 +6970,33 @@ static bool general_dma_address(NikonZ9State *s, unsigned ch, unsigned direction
         return false;
     }
     unsigned group = ch < 4 ? 1 : 2;
-    for (unsigned entry = direction; entry < 12; entry += 2) {
+    NikonGdmaWindow windows[6];
+    for (unsigned i = 0; i < ARRAY_SIZE(windows); i++) {
+        unsigned entry = direction + 2 * i;
         unsigned bank = group == 2 || (s->bus_windows[group][0][entry][0] & 0x10);
         uint64_t *w = s->bus_windows[group][bank][entry];
-        uint32_t start = w[0] & 0xffffffc0;
-        uint32_t span = -(uint32_t)(w[1] & 0xffffffc0);
-        if (local >= start && (uint64_t)local - start < span &&
-            bytes <= span - ((uint64_t)local - start)) {
-            uint64_t base = bank ? UINT64_C(0x800000000) : UINT64_C(0xc00000000);
-            *phys = ((base + (w[2] & UINT64_C(0xfffffffc0))) &
-                     UINT64_C(0xfffffffc0)) + local - start;
-            return dma_ram_range(s, *phys, bytes);
-        }
+        uint64_t base = bank ? UINT64_C(0x800000000) : UINT64_C(0xc00000000);
+        windows[i].start = w[0] & 0xffffffc0;
+        windows[i].span = -(uint32_t)(w[1] & 0xffffffc0);
+        windows[i].phys = (base + (w[2] & UINT64_C(0xfffffffc0))) &
+                          UINT64_C(0xfffffffc0);
     }
-    return false;
+    return nikon_gdma_translate(windows, ARRAY_SIZE(windows), local, bytes, phys) &&
+           dma_ram_range(s, *phys, bytes);
+}
+
+/* A rejected job never completes, so the firmware thread waits forever.
+ * Print the windows as they are now: bank, local start, span, bus base. */
+static void general_dma_dump_windows(NikonZ9State *s, unsigned ch)
+{
+    unsigned group = ch < 4 ? 1 : 2;
+    for (unsigned entry = 0; entry < 12; entry++) {
+        unsigned bank = group == 2 || (s->bus_windows[group][0][entry][0] & 0x10);
+        uint64_t *w = s->bus_windows[group][bank][entry];
+        fprintf(stderr, "Z9_GDMA rejected window group=%u entry=%u dir=%s bank=%u"
+                " raw=%" PRIx64 ",%" PRIx64 ",%" PRIx64 "\n",
+                group, entry, entry & 1 ? "dst" : "src", bank, w[0], w[1], w[2]);
+    }
 }
 
 static void general_dma_write(NikonZ9State *s, unsigned ch, unsigned word,
@@ -6409,27 +7042,30 @@ static void general_dma_write(NikonZ9State *s, unsigned ch, unsigned word,
     if (value != 0x11109003 || !source_ok || r[4] != 0x30f00 ||
         r[5] != 0 || bytes > 64 * MiB ||
         !general_dma_address(s, ch, 1, r[2], bytes, &dst) ||
-        (!fill && src < dst + bytes && dst < src + bytes)) {
+        (!fill && dst > src && dst < src + bytes)) {
         fprintf(stderr, "Z9_GDMA rejected ch=%u src=%" PRIx64
                 " dst=%" PRIx64 " bytes=%" PRIx64
                 " cfg=%08x,%08x,%08x,%08x\n",
                 ch, src, dst, bytes, r[3], r[4], r[5], r[6]);
+        general_dma_dump_windows(s, ch);
         unknown_access(s, addr, value, 4, true);
         return;
     }
-    for (uint64_t n = 0; n < bytes; n += sizeof(buf)) {
-        size_t count = MIN(bytes - n, sizeof(buf));
-        if (fill) {
-            memset(buf, fill_byte, count);
-        } else if (address_space_read(&address_space_memory, src + n,
-                                      MEMTXATTRS_UNSPECIFIED, buf, count) != MEMTX_OK) {
-            unknown_access(s, addr, value, 4, true);
-            return;
-        }
-        if (address_space_write(&address_space_memory, dst + n,
-                                MEMTXATTRS_UNSPECIFIED, buf, count) != MEMTX_OK) {
-            unknown_access(s, addr, value, 4, true);
-            return;
+    if (fill || src != dst) {
+        for (uint64_t n = 0; n < bytes; n += sizeof(buf)) {
+            size_t count = MIN(bytes - n, sizeof(buf));
+            if (fill) {
+                memset(buf, fill_byte, count);
+            } else if (address_space_read(&address_space_memory, src + n,
+                                          MEMTXATTRS_UNSPECIFIED, buf, count) != MEMTX_OK) {
+                unknown_access(s, addr, value, 4, true);
+                return;
+            }
+            if (address_space_write(&address_space_memory, dst + n,
+                                    MEMTXATTRS_UNSPECIFIED, buf, count) != MEMTX_OK) {
+                unknown_access(s, addr, value, 4, true);
+                return;
+            }
         }
     }
     /* Keep the programmed count: post-transfer count semantics unmeasured.
@@ -6775,8 +7411,27 @@ static uint64_t event_source_counter_period_ns(NikonZ9State *s, unsigned lane)
 static uint64_t event_source_period_ns(NikonZ9State *s, unsigned lane)
 {
     uint64_t programmed = event_source_counter_period_ns(s, lane);
-    return programmed ? programmed : s->event_timing_period_ns;
+    /* P13 (event-period-from-encoder): without a programmed counter clock the
+     * lab source ran at a fixed 33.3 ms even for 59.94p movies. The MP4 proxy
+     * feeder marks the frame 2-3 frames after the stop index as the last one
+     * (EOS) and the stop request waits only 100 ms for the encoder to finish;
+     * at 30 fps those frames take ~100 ms, so the stop raced the EOS, the VPU
+     * driver stayed in its encoding state and the next REC crashed (MOVCS_E).
+     * Follow the frame period of the configured movie encoder (Wave5 VUI). */
+    uint64_t base_period = programmed ? programmed :
+        (s->event_period_from_encoder && s->serial5_pcm_auto_frame_ns &&
+         s->serial5_pcm_auto_frame_ns >= 4000000) ? s->serial5_pcm_auto_frame_ns :
+        s->event_timing_period_ns;
+    return base_period;
 }
+static bool get_zr_extended_shutter_model(Object *obj, Error **errp)
+{ return NIKON_Z9_LAB(obj)->zr_extended_shutter_model; }
+static void set_zr_extended_shutter_model(Object *obj, bool value, Error **errp)
+{ NIKON_Z9_LAB(obj)->zr_extended_shutter_model = value; }
+static bool get_event_period_from_encoder(Object *obj, Error **errp)
+{ return NIKON_Z9_LAB(obj)->event_period_from_encoder; }
+static void set_event_period_from_encoder(Object *obj, bool value, Error **errp)
+{ NIKON_Z9_LAB(obj)->event_period_from_encoder = value; }
 
 /* An explicit external phase of a common running clock. Keep both
  * original channel causes and their original W1C, without choosing firmware
@@ -7202,6 +7857,7 @@ static void event_global1_update_irq(NikonZ9State *s)
  * the configured source mask, level/W1C ownership and all independent
  * DMA/NR/ISP completions. This is functional signaling, not silicon timing. */
 static bool video_raw_descriptor(NikonZ9State *s);
+static bool video_raw_select_source(NikonZ9State *s,unsigned *width,unsigned *height);
 
 /* Opt-in still input routing follows the actual RAW unit selection.
  * Ordinary preview retains its existing pixel-owned input status. Neither
@@ -8355,6 +9011,18 @@ static void event_timing_expire(void *opaque)
     if (!s->event_timing_active) {
         return;
     }
+    /* P10 (encoder-source-backpressure-model, opt-in): the functional
+     * Wave5 encodes on a host thread and its virtual-time duration depends
+     * on host speed (5.4K: longer than a source period). The firmware queues
+     * frames awaiting the encoder (muxer lane1 0xa034948d8, event 42110002)
+     * and stops REC ("Recording interrupted", 0x40f1ae9c error 1) when the
+     * backlog exceeds its limit. Hold the source cycle while an encode is in
+     * flight, as if the sensor ran slower; the period resumes afterwards. */
+    if (s->encoder_source_backpressure_model && s->wave5_busy) {
+        s->encoder_source_backpressure_waits++;
+        timer_mod(s->event_timing_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+        return;
+    }
     s->event_timing_ticks++;
     /* Preserve the cycle owner across a DMA which can pop a different-kind
      * FIFO head. That next owner starts on the following source cycle. */
@@ -8388,7 +9056,9 @@ static void event_timing_expire(void *opaque)
         s->sensor_manual_periodic_suppressed++;
     }
     if (continuous_counter) { s->event_raw_counter_ticks++; }
-    if (periodic_channel0) { s->event_channel_inputs++; }
+    if (periodic_channel0) {
+        s->event_channel_inputs++;
+    }
     else if (s->event_source_frame_arbiter_model) { s->event_source_periodic_suppressed++; }
     /* Opt-in paired auxiliary boundaries. The original4115ab5c maps
      * bit0 to the stop wait1000; bit1 supplies the existing cycle2000.
@@ -8799,6 +9469,10 @@ static bool serial5_audio_config_access(NikonZ9State *s, hwaddr addr,
         s->serial5_audio_stops += ctpop32((*field & ~next) & 0x3000);
         if (!(next & 0x1000)) { s->serial5_pcm_phase[(addr-0x0e200100)/0x100]=0; }
     }
+    if (off == 8 || addr == 0x0e200000 || off == 0x10) {
+        fprintf(stderr, "Z9_SERIAL5_CFG addr=%" PRIx64 " old=%x new=%x pc=%" PRIx64 "\n", (uint64_t)addr, *field, next,
+                current_cpu ? ARM_CPU(current_cpu)->env.pc : 0);
+    }
     *field = next; s->serial5_audio_writes++;
     return true;
 }
@@ -9096,6 +9770,9 @@ static bool pdma_write(NikonZ9State *s, unsigned ch, unsigned word, uint32_t val
     }
     r[word] = value;
     pdma_irq_update(s, ch);
+    if (s->zr_lens_af && ch == 1 && word == 0 && !(value & 0x80000000u)) {
+        s->zr_lens_af_state.stream_active = false;
+    }
     return true;
 }
 
@@ -9134,6 +9811,346 @@ static int serial5_pcm_request(NikonZ9State *s, unsigned channel, uint64_t *phys
     return found;
 }
 
+
+/* ---- zr-audio-sim -------------------------------------------------------
+ * Fills the serial5 RX PCM blocks of serial5-pcm-selfdrive with a synthetic
+ * stereo signal so the live-view audio meters move in zrui.  Types:
+ *   off/silence  zeros (default; identical to the plain selfdrive)
+ *   tone         1 kHz left, 440 Hz right (constant)
+ *   noise        independent white noise L/R
+ *   pink         independent pink-ish noise L/R
+ *   sweep        level ramps -60 dB -> 0 dB over 6 s (both sides, R lags)
+ *   clip         full-scale square wave (meters in the red)
+ *   mix          random scenes: noise floor, tone bursts, speech-like
+ *                envelopes, different L/R, occasional peaks into clipping
+ * Sample format: signed 24-bit placed at bit <shift> of each LE32 word. */
+enum { ZR_AUDIO_SIM_OFF, ZR_AUDIO_SIM_TONE, ZR_AUDIO_SIM_NOISE, ZR_AUDIO_SIM_PINK,
+       ZR_AUDIO_SIM_SWEEP, ZR_AUDIO_SIM_CLIP, ZR_AUDIO_SIM_MIX, ZR_AUDIO_SIM_SPEECH };
+static const char *const zr_audio_sim_names[] = {
+    "off", "tone", "noise", "pink", "sweep", "clip", "mix", "speech" };
+
+static double asim_rand(NikonZ9State *s)
+{
+    uint64_t x = s->asim.rng ? s->asim.rng : 0x9e3779b97f4a7c15ULL;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    s->asim.rng = x;
+    return (double)(x >> 11) / 9007199254740992.0;   /* [0,1) */
+}
+
+static double asim_noise(NikonZ9State *s) { return asim_rand(s) * 2.0 - 1.0; }
+
+static void asim_new_segment(NikonZ9State *s, unsigned c, unsigned rate)
+{
+    bool speech = s->asim.type == ZR_AUDIO_SIM_SPEECH;
+    /* a new "scene" every 0.15..0.9 s: independent L/R gains and tone pitch */
+    for (unsigned side = 0; side < 2; side++) {
+        double r = asim_rand(s);
+        double db = r < 0.15 ? -48.0 + 10.0 * asim_rand(s)        /* quiet */
+                  : r < 0.85 ? -24.0 + 18.0 * asim_rand(s)        /* normal */
+                  : -6.0 + 6.0 * asim_rand(s);                    /* loud */
+        if (speech) {                                             /* pauses, no clipping */
+            db = r < 0.25 ? -60.0 : r < 0.9 ? -26.0 + 16.0 * asim_rand(s) : -12.0 + 6.0 * asim_rand(s);
+        }
+        s->asim.target[c][side] = pow(10.0, db / 20.0);
+        s->asim.tone_hz[c][side] = 120.0 + 1800.0 * asim_rand(s) * asim_rand(s);
+    }
+    s->asim.seg_left[c] = (uint32_t)(rate * (0.15 + 0.75 * asim_rand(s)));
+    /* occasional transient that drives one side into clipping */
+    if (!speech && asim_rand(s) < 0.12) {
+        s->asim.burst_left[c] = (uint32_t)(rate * (0.04 + 0.12 * asim_rand(s)));
+    }
+}
+
+static void asim_sample(NikonZ9State *s, unsigned c, unsigned rate, double out[2])
+{
+    double g = pow(10.0, s->asim.level_db / 20.0);
+    double t_step = 1.0 / rate;
+    switch (s->asim.type) {
+    case ZR_AUDIO_SIM_TONE:
+        out[0] = g * sin(s->asim.ph[c][0]); out[1] = g * sin(s->asim.ph[c][1]);
+        s->asim.ph[c][0] += 2 * M_PI * 1000.0 * t_step;
+        s->asim.ph[c][1] += 2 * M_PI * 440.0 * t_step;
+        break;
+    case ZR_AUDIO_SIM_NOISE:
+        out[0] = g * asim_noise(s); out[1] = g * asim_noise(s);
+        break;
+    case ZR_AUDIO_SIM_PINK:
+        for (unsigned side = 0; side < 2; side++) {
+            double *b = s->asim.pink[c][side], w = asim_noise(s);
+            b[0] = 0.99765 * b[0] + w * 0.0990460;
+            b[1] = 0.96300 * b[1] + w * 0.2965164;
+            b[2] = 0.57000 * b[2] + w * 1.0526913;
+            out[side] = g * 0.25 * (b[0] + b[1] + b[2] + w * 0.1848);
+        }
+        break;
+    case ZR_AUDIO_SIM_SWEEP: {
+        /* ph[c][2] = time in s */
+        for (unsigned side = 0; side < 2; side++) {
+            double t = fmod(s->asim.ph[c][2] + side * 1.5, 6.0);
+            double db = -60.0 + 60.0 * (t / 6.0);
+            out[side] = pow(10.0, db / 20.0) * sin(s->asim.ph[c][side]);
+            s->asim.ph[c][side] += 2 * M_PI * (side ? 660.0 : 1000.0) * t_step;
+        }
+        s->asim.ph[c][2] += t_step;
+        break;
+    }
+    case ZR_AUDIO_SIM_CLIP:
+        out[0] = sin(s->asim.ph[c][0]) >= 0 ? 1.0 : -1.0;
+        out[1] = sin(s->asim.ph[c][1]) >= 0 ? 1.0 : -1.0;
+        s->asim.ph[c][0] += 2 * M_PI * 500.0 * t_step;
+        s->asim.ph[c][1] += 2 * M_PI * 330.0 * t_step;
+        break;
+    case ZR_AUDIO_SIM_MIX:
+    case ZR_AUDIO_SIM_SPEECH: {
+        if (!s->asim.seg_left[c]--) {
+            asim_new_segment(s, c, rate);
+        }
+        /* speech-like syllable modulation ~4 Hz */
+        s->asim.ph[c][2] += 2 * M_PI * 4.3 * t_step;
+        s->asim.ph[c][3] += 2 * M_PI * 2.7 * t_step;
+        for (unsigned side = 0; side < 2; side++) {
+            double *e = &s->asim.env[c][side];
+            double tgt = s->asim.target[c][side];
+            *e += (tgt - *e) * (tgt > *e ? 0.004 : 0.0006);   /* attack / release */
+            double syl = 0.55 + 0.45 * sin(side ? s->asim.ph[c][3] : s->asim.ph[c][2]);
+            double *b = s->asim.pink[c][side], w = asim_noise(s);
+            b[0] = 0.99765 * b[0] + w * 0.0990460;
+            b[1] = 0.96300 * b[1] + w * 0.2965164;
+            b[2] = 0.57000 * b[2] + w * 1.0526913;
+            double pink = 0.25 * (b[0] + b[1] + b[2] + w * 0.1848);
+            double tone = sin(s->asim.ph[c][side]);
+            s->asim.ph[c][side] += 2 * M_PI * s->asim.tone_hz[c][side] * t_step;
+            double v = *e * syl * (0.6 * tone + 0.8 * pink) + 0.003 * asim_noise(s);
+            out[side] = g * 2.0 * v;
+        }
+        if (s->asim.burst_left[c]) {
+            s->asim.burst_left[c]--;
+            unsigned side = (s->asim.seg_left[c] & 1);
+            out[side] = asim_noise(s) > 0 ? 1.2 : -1.2;   /* hard clip */
+        }
+        break;
+    }
+    default:
+        out[0] = out[1] = 0;
+        break;
+    }
+    /* balance: -1 = left only, +1 = right only */
+    if (s->asim.balance > 0) {
+        out[0] *= 1.0 - s->asim.balance;
+    } else if (s->asim.balance < 0) {
+        out[1] *= 1.0 + s->asim.balance;
+    }
+}
+
+static void asim_fill(NikonZ9State *s, unsigned channel, uint8_t *data, unsigned words)
+{
+    unsigned rate = s->serial5_pcm_rate[channel] ? s->serial5_pcm_rate[channel] : 48000;
+    int32_t peak[2] = { 0, 0 };
+    for (unsigned phase = 0; phase < 4; phase++) {
+        s->asim.ph[channel][phase] = fmod(s->asim.ph[channel][phase], 2 * M_PI * 1000.0);
+    }
+    for (unsigned i = 0; i + 1 < words; i += 2) {
+        double v[2];
+        asim_sample(s, channel, rate, v);
+        for (unsigned side = 0; side < 2; side++) {
+            double x = v[side] > 1.0 ? 1.0 : v[side] < -1.0 ? -1.0 : v[side];
+            int32_t q = (int32_t)lrint(x * 8388607.0);          /* signed 24-bit */
+            int32_t a = q < 0 ? -q : q;
+            if (a > peak[side]) {
+                peak[side] = a;
+            }
+            uint32_t w = s->asim.shift >= 8 ? (uint32_t)q << 8
+                                            : ((uint32_t)q & 0xffffffu) << s->asim.shift;
+            if (s->asim.shift == 0) {
+                w = (uint32_t)q;   /* sign-extended 24-bit */
+            }
+            stl_le_p(data + (i + side) * 4, w);
+        }
+    }
+    if (channel == 0) {
+        s->asim.peak[0] = peak[0];
+        s->asim.peak[1] = peak[1];
+    }
+}
+
+static char *get_zr_audio_sim(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    return g_strdup_printf("{\"type\":\"%s\",\"level_db\":%.1f,\"balance\":%.2f,\"shift\":%u,"
+                           "\"peak_l_dbfs\":%.1f,\"peak_r_dbfs\":%.1f,\"blocks\":%" PRIu64 "}",
+                           zr_audio_sim_names[s->asim.type], s->asim.level_db, s->asim.balance,
+                           s->asim.shift,
+                           s->asim.peak[0] ? 20 * log10(s->asim.peak[0] / 8388607.0) : -144.0,
+                           s->asim.peak[1] ? 20 * log10(s->asim.peak[1] / 8388607.0) : -144.0,
+                           s->serial5_pcm_auto_blocks);
+}
+
+/* "type[:level_db[:balance[:shift]]]", e.g. "mix", "tone:-18", "noise:-6:0.5".
+ * "/" may stand for ":" (machine option lists). Settable at run time. */
+static void set_zr_audio_sim(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    g_auto(GStrv) f = g_strsplit_set(value, ":/", -1);
+    unsigned type = ~0u;
+    for (unsigned i = 0; i < G_N_ELEMENTS(zr_audio_sim_names); i++) {
+        if (f[0] && !strcmp(f[0], zr_audio_sim_names[i])) {
+            type = i;
+        }
+    }
+    if (f[0] && !strcmp(f[0], "silence")) {
+        type = ZR_AUDIO_SIM_OFF;
+    }
+    if (type == ~0u) {
+        error_setg(errp, "zr-audio-sim: type off|silence|tone|noise|pink|sweep|clip|mix|speech[:level_db[:balance[:shift]]]");
+        return;
+    }
+    double level = s->asim.type || s->asim.level_db ? s->asim.level_db : -12.0;
+    double bal = s->asim.balance;
+    unsigned shift = s->asim.shift;
+    if (f[0] && f[1] && *f[1]) {
+        level = g_ascii_strtod(f[1], NULL);
+        if (f[2] && *f[2]) {
+            bal = g_ascii_strtod(f[2], NULL);
+            if (f[3] && *f[3]) {
+                shift = (unsigned)strtoul(f[3], NULL, 0);
+            }
+        }
+    }
+    if (level > 6.0 || level < -90.0 || bal < -1.0 || bal > 1.0 || shift > 8) {
+        error_setg(errp, "zr-audio-sim: level -90..+6 dBFS, balance -1..1, shift 0..8");
+        return;
+    }
+    s->asim.type = type;
+    s->asim.level_db = level;
+    s->asim.balance = bal;
+    s->asim.shift = shift;
+    if (!type) {
+        s->asim.peak[0] = s->asim.peak[1] = 0;
+    }
+}
+
+
+/* ---- zr-audio-meter ------------------------------------------------------
+ * Live audio meter input.  The firmware level path (C2.00 0x40e188d0 via
+ * 0x40e87260 / 0x40f37dac -> GUI state 0xa035cd790 +0x200..+0x204 -> stock
+ * meter 0x4042eb08) samples the serial5 RX data
+ * registers 0x0e200000 + ch*0x100 + 0x154 / 0x158 and maps their top byte
+ * (bits 16..23 of a 24-bit sample) to 14 segments; peak hold and redraw are
+ * its own.  This timer presents the simulator's current peak (meter
+ * ballistics: instant attack, ~20 dB/s release) in those registers. */
+#define ZR_AUDIO_METER_RATE 48000
+#define ZR_AUDIO_METER_TICK_NS 50000000LL
+
+static unsigned asim_db_to_segments(double db)
+{
+    if (db >= -0.5) {
+        return 14;                       /* clipping: red segment */
+    }
+    if (db >= -12.0) {
+        return 10 + (unsigned)((db + 12.0) / 12.0 * 3.999);   /* 10..13 */
+    }
+    if (db >= -40.0) {
+        return 1 + (unsigned)((db + 40.0) / 28.0 * 8.999);    /* 1..9 */
+    }
+    return 0;
+}
+
+static void asim_meter_tick(void *opaque)
+{
+    NikonZ9State *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (s->asim.meter_on) {
+        /* run the generator on its own state slot (channel 4) for one tick */
+        double pk[2] = { 0, 0 };
+        unsigned n = ZR_AUDIO_METER_RATE / 20;
+        for (unsigned i = 0; i < n; i++) {
+            double v[2];
+            asim_sample(s, 4, ZR_AUDIO_METER_RATE, v);
+            for (unsigned c = 0; c < 2; c++) {
+                double a = fabs(v[c]);
+                if (a > pk[c]) {
+                    pk[c] = a;
+                }
+            }
+        }
+        uint8_t lv[2], hd[2];
+        for (unsigned c = 0; c < 2; c++) {
+            double db = pk[c] > 1e-6 ? 20.0 * log10(pk[c]) : -120.0;
+            /* meter ballistics: instant attack, ~20 dB/s release */
+            double fall = s->asim.meter_db[c] - 1.0;
+            s->asim.meter_db[c] = db > fall ? db : fall;
+            if (s->asim.meter_db[c] >= s->asim.hold_db[c] || now > s->asim.hold_until[c]) {
+                s->asim.hold_db[c] = s->asim.meter_db[c];
+                s->asim.hold_until[c] = now + 1500000000LL;
+            }
+            lv[c] = asim_db_to_segments(s->asim.meter_db[c]);
+            hd[c] = asim_db_to_segments(s->asim.hold_db[c]);
+        }
+        (void)hd;
+        for (unsigned c = 0; c < 2; c++) {
+            double lin = pow(10.0, s->asim.meter_db[c] / 20.0);
+            if (lin > 1.0) {
+                lin = 1.0;
+            }
+            if (s->zr_still_scene) {
+                /* zr-still-scene: present the segment floor, so the level
+                 * registers only change when the lit segment count does
+                 * (steady room tone gives one constant value instead of
+                 * per-tick peak jitter). */
+                unsigned seg = lv[c];
+                double floor_db = seg >= 14 ? 0.0 :
+                    seg >= 10 ? -12.0 + (seg - 10) * 12.0 / 3.999 + 0.01 :
+                    seg >= 1 ? -40.0 + (seg - 1) * 28.0 / 8.999 + 0.01 : -120.0;
+                lin = seg ? pow(10.0, floor_db / 20.0) : 0.0;
+            }
+            uint32_t v = (uint32_t)lrint(lin * 8388607.0);
+            if (s->zr_still_scene) {
+                /* Keep the top byte (what the meter maps to segments) and let
+                 * the low bits move like a live input: fully constant sample
+                 * registers stop the VIDEO REC start (observed in zrui). */
+                v = (v & 0xff0000) | 0x8000 | (uint32_t)(s->asim.meter_writes & 0xff);
+            }
+            for (unsigned ch = 0; ch < 5; ch++) {
+                s->serial5_audio_samples[ch][c] = v;
+            }
+        }
+        s->asim.meter_writes++;
+    }
+    timer_mod(s->asim.meter_timer, now + ZR_AUDIO_METER_TICK_NS);
+}
+
+static char *get_zr_audio_meter(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    return g_strdup_printf("{\"on\":%s,\"level_db\":[%.1f,%.1f],\"segments\":[%u,%u],"
+                           "\"register\":[%u,%u],\"ticks\":%" PRIu64 "}",
+                           s->asim.meter_on ? "true" : "false",
+                           s->asim.meter_db[0], s->asim.meter_db[1],
+                           asim_db_to_segments(s->asim.meter_db[0]),
+                           asim_db_to_segments(s->asim.meter_db[1]),
+                           s->serial5_audio_samples[0][0], s->serial5_audio_samples[0][1],
+                           s->asim.meter_writes);
+}
+
+static void set_zr_audio_meter(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (strcmp(value, "on") && strcmp(value, "off")) {
+        error_setg(errp, "zr-audio-meter: on | off");
+        return;
+    }
+    s->asim.meter_on = !strcmp(value, "on");
+    if (!s->asim.meter_on) {
+        for (unsigned ch = 0; ch < 5; ch++) {
+            s->serial5_audio_samples[ch][0] = s->serial5_audio_samples[ch][1] = 0;
+        }
+    }
+    if (!s->asim.meter_timer) {
+        s->asim.meter_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, asim_meter_tick, s);
+        timer_mod(s->asim.meter_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ZR_AUDIO_METER_TICK_NS);
+    }
+}
+
 static void set_serial5_pcm_input(Object *obj, const char *value, Error **errp)
 {
     NikonZ9State *s=NIKON_Z9_LAB(obj);
@@ -9149,8 +10166,12 @@ static void set_serial5_pcm_input(Object *obj, const char *value, Error **errp)
         error_setg(errp,"PCM input does not match one enabled mapped pending RX descriptor");return;
     }
     uint8_t *data=g_malloc(words*4);
-    for (unsigned i=0;i<words;i+=2) {
-        stl_le_p(data+i*4,left);stl_le_p(data+i*4+4,right);
+    if (s->asim.type && !left && !right) {
+        asim_fill(s,channel,data,words);
+    } else {
+        for (unsigned i=0;i<words;i+=2) {
+            stl_le_p(data+i*4,left);stl_le_p(data+i*4+4,right);
+        }
     }
     MemTxResult result=address_space_write(&address_space_memory,target,
         MEMTXATTRS_UNSPECIFIED,data,words*4);
@@ -9164,6 +10185,214 @@ static void set_serial5_pcm_input(Object *obj, const char *value, Error **errp)
     pdma_progress(s,ch,0);
 }
 
+/* Serial5 audio TX: during movie REC the original driver (40e17d10 sets
+ * port +8 bit13, 40e18210 queues PDMA mem->TX FIFO +04) streams the REC
+ * buffer out of the port and waits for each block's PDMA success (driver
+ * flag bits 2..4 -> m9 -> 0x42020110 -> SoundEv0 0x431d0017). Without that
+ * completion the REC audio stop (0x431d0012/0x42020107) never runs and the
+ * capture layer stays in state 3, so the next REC has no audio. The FIFO is
+ * drained at the port's PCM rate; data is not interpreted (no codec/DSP). */
+static void serial5_tx_drain(NikonZ9State *s, int64_t now)
+{
+    for (unsigned c = 0; c < 5; c++) {
+        if (!(s->serial5_config[c][0] & 0x2000)) {
+            s->serial5_tx_token[c] = 0;
+            continue;
+        }
+        uint32_t fifo = 0x0e200104 + c * 0x100;
+        int ch = -1;
+        for (unsigned i = 0; i < 24; i++) {
+            uint32_t *r = s->peripheral24[i];
+            if ((r[0] & 0x80000000u) && r[6] == fifo && ((r[1] >> 16) & 7) != 5) {
+                ch = i; break;
+            }
+        }
+        if (ch < 0) {
+            s->serial5_tx_token[c] = 0;
+            continue;
+        }
+        uint32_t *r = s->peripheral24[ch];
+        unsigned words = (r[0] & 0xffff) + 1;
+        uint64_t token = ((uint64_t)ch << 56) | ((uint64_t)words << 32) | r[4] | 1;
+        if (token != s->serial5_tx_token[c]) {
+            unsigned rate = s->serial5_pcm_rate[c] ? s->serial5_pcm_rate[c] : 48000;
+            s->serial5_tx_token[c] = token;
+            s->serial5_tx_due_ns[c] = now + (uint64_t)words * 500000000ULL / rate;
+            continue;
+        }
+        if ((uint64_t)now < s->serial5_tx_due_ns[c]) {
+            continue;
+        }
+        s->serial5_tx_token[c] = 0;
+        s->serial5_tx_blocks[c]++;
+        pdma_progress(s, ch, 0);
+    }
+}
+
+/* Optional (serial5-pcm-source-clock): PCM capture blocks follow the media
+ * time of the video source clock (one source period per delivered source
+ * event) instead of host-paced virtual time. The emulator delivers video far
+ * below real time, while the movie writer only muxes audio matching written
+ * video; real-time PCM then piles up in the firmware's audio buffer and the
+ * recorder stops after ~78 s (P12). Without a running source clock the media
+ * time follows virtual time, so both domains stay continuous. */
+static uint64_t serial5_pcm_clock(NikonZ9State *s, uint64_t virtual_now)
+{
+    uint64_t frame_ns = s->serial5_pcm_frame_ns ? s->serial5_pcm_frame_ns : s->serial5_pcm_auto_frame_ns;
+    if (!s->serial5_pcm_source_clock) { return virtual_now; }
+    if (!frame_ns) {   /* no recording frame rate known yet: follow virtual time */
+        s->serial5_pcm_seen_frames = s->raw_pipeline_frames;
+        s->serial5_pcm_media_ns = virtual_now;
+        s->serial5_pcm_seen_pictures = s->serial5_pcm_encoded_pictures;
+        s->serial5_pcm_last_virtual_ns = virtual_now;
+        return virtual_now;
+    }
+    /* Media time = produced video frames x the recording frame period. While
+     * no frame arrives for a while (STBY/LV stopped), virtual time continues
+     * so the audio meter keeps running. */
+    /* While the movie encoder runs, its pictures are the recorded frames
+     * (og 25p: RAW pipeline outputs lag the R3D/proxy frames, audio fell
+     * short and the MP4 dropped its last interleave chunk). */
+    uint64_t frames = s->raw_pipeline_frames;
+    if (s->serial5_pcm_encoded_pictures != s->serial5_pcm_seen_pictures) {
+        uint64_t n = s->serial5_pcm_encoded_pictures - s->serial5_pcm_seen_pictures;
+        if (!s->serial5_pcm_picture_ns ||
+            virtual_now >= s->serial5_pcm_picture_ns + 2000000000ULL) {
+            /* Encoder (re)started (no picture for 2 s, so a short stall under
+             * host load does not stack leads): give audio a 1 s lead over the pictures.
+             * The muxer's last 0.5 s interleave chunk needs audio past the
+             * final picture; without it the MP4 proxy dropped that chunk
+             * (og 132/144, R3D 2130/2160).  1 s stays far below the ~6.4 s
+             * skew at which the firmware interrupts recording. */
+            s->serial5_pcm_media_ns += 1000000000ULL;
+        }
+        s->serial5_pcm_media_ns += n * frame_ns;
+        s->serial5_pcm_media_frames += n;
+        s->serial5_pcm_seen_pictures = s->serial5_pcm_encoded_pictures;
+        s->serial5_pcm_seen_frames = frames;
+        s->serial5_pcm_picture_ns = virtual_now;
+    } else if (s->serial5_pcm_picture_ns &&
+               virtual_now < s->serial5_pcm_picture_ns + 500000000ULL) {
+        /* Encoder active: RAW outputs between its pictures are the same
+         * frames; counting them too doubled the audio (long REC interrupted). */
+        s->serial5_pcm_seen_frames = frames;
+        return s->serial5_pcm_media_ns;
+    } else if (frames != s->serial5_pcm_seen_frames) {
+        s->serial5_pcm_media_ns += (frames - s->serial5_pcm_seen_frames) * frame_ns;
+        s->serial5_pcm_media_frames += frames - s->serial5_pcm_seen_frames;
+        s->serial5_pcm_seen_frames = frames;
+    } else if (virtual_now > s->serial5_pcm_last_virtual_ns + 500000000ULL) {
+        s->serial5_pcm_media_ns += virtual_now - s->serial5_pcm_last_virtual_ns;
+    } else {
+        return s->serial5_pcm_media_ns;
+    }
+    s->serial5_pcm_last_virtual_ns = virtual_now;
+    return s->serial5_pcm_media_ns;
+}
+
+static void serial5_pcm_selfdrive_tick(void *opaque)
+{
+    NikonZ9State *s = opaque;
+    int64_t virtual_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t now = serial5_pcm_clock(s, virtual_now);
+    for (unsigned c = 0; c < 5; c++) {
+        if (!s->serial5_pcm_rate[c]) {
+            continue;
+        }
+        uint64_t physical;
+        int ch = serial5_pcm_request(s, c, &physical);
+        if (ch < 0) {
+            s->serial5_pcm_token[c] = 0;
+            continue;
+        }
+        unsigned words = (s->peripheral24[ch][0] & 0xffff) + 1;
+        uint64_t token = ((uint64_t)s->serial5_pcm_phase[c] << 63) | ((uint64_t)words << 32) |
+                         s->peripheral24[ch][6] | 1;
+        if (token != s->serial5_pcm_token[c]) {
+            /* a complete block takes words/2 stereo frames at the channel rate */
+            uint64_t block_ns = (uint64_t)words * 500000000ULL / s->serial5_pcm_rate[c];
+            uint64_t prev = s->serial5_pcm_due_ns[c];
+            s->serial5_pcm_token[c] = token;
+            if (s->serial5_pcm_source_clock && prev && prev <= (uint64_t)now &&
+                (uint64_t)now < prev + 2000000000ULL) {
+                /* Source clock: the media time advances in whole video
+                 * periods, so restarting each block at "now" lost the step
+                 * overshoot every block (audio fell behind the pictures and
+                 * the MP4 dropped its last interleave chunk) and absorbed the
+                 * encoder-start lead.  Continue the block grid instead. */
+                s->serial5_pcm_due_ns[c] = prev + block_ns;
+            } else {
+                s->serial5_pcm_due_ns[c] = now + block_ns;
+            }
+            continue;
+        }
+        if ((uint64_t)now < s->serial5_pcm_due_ns[c]) {
+            continue;
+        }
+        g_autofree char *v = g_strdup_printf("%u:%u:%x:%x:0:0", c, s->serial5_pcm_phase[c],
+                                             s->peripheral24[ch][6], words);
+        Error *err = NULL;
+        set_serial5_pcm_input(OBJECT(s), v, &err);
+        if (err) {
+            error_free(err);
+        } else {
+            s->serial5_pcm_auto_blocks++;
+        }
+        s->serial5_pcm_token[c] = 0;
+    }
+    serial5_tx_drain(s, virtual_now);
+    timer_mod(s->serial5_pcm_timer, virtual_now + 2000000);
+}
+
+static void get_serial5_pcm_frame_ns(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{ uint64_t x=NIKON_Z9_LAB(obj)->serial5_pcm_frame_ns; visit_type_uint64(v, name, &x, errp); }
+static void set_serial5_pcm_frame_ns(Object *obj, Visitor *v, const char *name, void *opaque, Error **errp)
+{ uint64_t x; if (visit_type_uint64(v, name, &x, errp)) { NIKON_Z9_LAB(obj)->serial5_pcm_frame_ns=x; } }
+
+static bool get_serial5_pcm_source_clock(Object *obj, Error **errp)
+{ return NIKON_Z9_LAB(obj)->serial5_pcm_source_clock; }
+static void set_serial5_pcm_source_clock(Object *obj, bool value, Error **errp)
+{ NIKON_Z9_LAB(obj)->serial5_pcm_source_clock = value; }
+
+static char *get_serial5_pcm_selfdrive(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    GString *o = g_string_new("");
+    for (unsigned c = 0; c < 5; c++) {
+        if (s->serial5_pcm_rate[c]) {
+            g_string_append_printf(o, "%s%u:%u", o->len ? "," : "", c, s->serial5_pcm_rate[c]);
+        }
+    }
+    g_string_append_printf(o, " blocks=%" PRIu64, s->serial5_pcm_auto_blocks);
+    if (s->serial5_pcm_source_clock) {
+        g_string_append_printf(o, " media_ns=%" PRIu64 " media_frames=%" PRIu64 " period_ns=%" PRIu64,
+                               s->serial5_pcm_media_ns, s->serial5_pcm_media_frames,
+                               s->serial5_pcm_frame_ns ? s->serial5_pcm_frame_ns : s->serial5_pcm_auto_frame_ns);
+    }
+    return g_string_free(o, false);
+}
+
+static void set_serial5_pcm_selfdrive(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    uint32_t rates[5] = { 0 };
+    g_auto(GStrv) items = g_strsplit_set(value, ",/", -1);  /* "/" fits inside -M lists */
+    for (unsigned i = 0; items[i]; i++) {
+        unsigned c, r;
+        char extra;
+        if (sscanf(items[i], "%u:%u%c", &c, &r, &extra) != 2 || c >= 5 || r < 8000 || r > 384000) {
+            error_setg(errp, "serial5-pcm-selfdrive needs channel:rate[,..] (0..4, 8000..384000)");
+            return;
+        }
+        rates[c] = r;
+    }
+    memcpy(s->serial5_pcm_rate, rates, sizeof(rates));
+    if (!s->serial5_pcm_timer) {
+        s->serial5_pcm_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, serial5_pcm_selfdrive_tick, s);
+    }
+    timer_mod(s->serial5_pcm_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000000);
+}
+
 static char *get_serial5_pcm_state(Object *obj, Error **errp)
 {
     NikonZ9State *s=NIKON_Z9_LAB(obj);GString *out=g_string_new("{\"channels\":[");
@@ -9171,14 +10400,127 @@ static char *get_serial5_pcm_state(Object *obj, Error **errp)
         uint64_t physical=0;int ch=serial5_pcm_request(s,i,&physical);
         g_string_append_printf(out,"%s{\"channel\":%u,\"phase\":%u,\"ready\":%s,"
             "\"dma_channel\":%d,\"local\":%u,\"words\":%u,\"physical\":%"PRIu64
-            ",\"blocks\":%"PRIu64",\"received_words\":%"PRIu64",\"irq_assertions\":%"PRIu64"}",
+            ",\"blocks\":%"PRIu64",\"received_words\":%"PRIu64",\"irq_assertions\":%"PRIu64
+            ",\"tx_blocks\":%"PRIu64"}",
             i?",":"",i,s->serial5_pcm_phase[i],ch>=0?"true":"false",ch,
             ch>=0?s->peripheral24[ch][6]:0,ch>=0?(s->peripheral24[ch][0]&0xffff)+1:0,
-            ch>=0?physical:0,s->serial5_pcm_blocks[i],s->serial5_pcm_words[i],s->serial5_pcm_irqs[i]);
+            ch>=0?physical:0,s->serial5_pcm_blocks[i],s->serial5_pcm_words[i],s->serial5_pcm_irqs[i],
+            s->serial5_tx_blocks[i]);
     }
     g_string_append(out,"],\"physical_clock_verified\":false,\"physical_packing_verified\":false,"
         "\"scope\":\"explicit complete stereo LE32 blocks, actual original RX DMA and IRQ; no codec/DSP execution\"}");
     return g_string_free(out,false);
+}
+
+/* Diagnostic only (P3 gain survey): ZR_SERIAL_TX_TRACE=<hex channel mask>
+ * logs PIO TX words and DMA TX payloads. Unset = no output, no behaviour. */
+static unsigned zr_serial_tx_trace_mask(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("ZR_SERIAL_TX_TRACE");
+        cached = v ? (int)(strtoul(v, NULL, 16) & 0x7ff) : 0;
+    }
+    return (unsigned)cached;
+}
+
+/* P3 opt-in sensor gain (ZR_SENSOR_GAIN="ref:step:hcg_mul", unset = off).
+ * Serial ch8 PIO carries CMOS register writes: 0x81, reg hi, reg lo, data...
+ * (one transaction per chip-select; next 0x81 after >=3 bytes starts anew).
+ * Observed in C2.00: reg 0x006a 1/0 = per-frame group hold, reg 0x0040 u16 LE
+ * = analog gain code (AE ramps it at a fixed shutter), reg 0x005a = conversion
+ * gain (0 LOW / 1 HIGH base). Gain/HCG take effect at hold release (6a=0) or
+ * immediately outside a hold. The code->dB curve is NOT recovered: factor =
+ * 2^((code-ref)/step) * (hcg ? hcg_mul : 1). Only video RAW packets use it. */
+static bool zr_sensor_gain_params(double *ref, double *step, double *hcg)
+{
+    static int parsed = -1;
+    static double r = 0x867, st = 256, h = 2.0;
+    if (parsed < 0) {
+        const char *v = getenv("ZR_SENSOR_GAIN");
+        parsed = v && *v;
+        if (parsed) {
+            double a, b, c;
+            int n = sscanf(v, "%lf:%lf:%lf", &a, &b, &c);
+            if (n >= 1 && a > 0) { r = a; }
+            if (n >= 2 && b > 0) { st = b; }
+            if (n >= 3 && c > 0) { h = c; }
+        }
+    }
+    *ref = r; *step = st; *hcg = h;
+    return parsed > 0;
+}
+
+static bool zr_sensor_reg_trace(void)
+{
+    static int t = -1;
+    if (t < 0) {
+        t = getenv("ZR_SENSOR_REG_TRACE") != NULL;
+    }
+    return t;
+}
+
+static void zr_sensor_tx_commit(NikonZ9State *s)
+{
+    unsigned n = s->zr_sensor_tx_len;
+    double ref, step, hcgmul;
+    s->zr_sensor_tx_len = 0;
+    if (n >= 4 && s->zr_sensor_tx[0] == 0x81) {
+        unsigned b0 = (s->zr_sensor_tx[1] << 8) | s->zr_sensor_tx[2];
+        for (unsigned i = 3; i < n; i++) {
+            unsigned reg = (b0 + i - 3) & 0xffff;
+            if (zr_sensor_reg_trace() && s->zr_sensor_regs[reg] != s->zr_sensor_tx[i] &&
+                reg != 0x006a) {
+                fprintf(stderr, "ZR_SENSOR_REG t=%" PRId64 " reg=%04x %02x->%02x\n",
+                        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), reg, s->zr_sensor_regs[reg], s->zr_sensor_tx[i]);
+            }
+            s->zr_sensor_regs[reg] = s->zr_sensor_tx[i];
+        }
+    }
+    if (n < 4 || s->zr_sensor_tx[0] != 0x81 || !zr_sensor_gain_params(&ref, &step, &hcgmul)) {
+        return;
+    }
+    unsigned base = (s->zr_sensor_tx[1] << 8) | s->zr_sensor_tx[2];
+    bool changed = false;
+    for (unsigned i = 3; i < n; i++) {
+        unsigned reg = base + i - 3;
+        uint8_t v = s->zr_sensor_tx[i];
+        if (reg == 0x0040) {
+            s->zr_sensor_gain_code = (s->zr_sensor_gain_code & 0xff00) | v; changed = true;
+        } else if (reg == 0x0041) {
+            s->zr_sensor_gain_code = (s->zr_sensor_gain_code & 0x00ff) | (v << 8); changed = true;
+        } else if (reg == 0x005a) {
+            s->zr_sensor_hcg = v & 1; changed = true;
+        }
+    }
+    if (!changed || !s->zr_sensor_gain_code) {
+        return;
+    }
+    double f = pow(2.0, ((double)s->zr_sensor_gain_code - ref) / step) *
+               (s->zr_sensor_hcg ? hcgmul : 1.0);
+    uint32_t q = (uint32_t)MIN(f * 65536.0 + 0.5, (double)(64u << 16));
+    if (q != s->zr_sensor_gain_q16) {
+        s->zr_sensor_gain_q16 = q;
+        s->zr_sensor_gain_epoch++;
+        fprintf(stderr, "ZR_SENSOR_GAIN code=0x%x hcg=%u factor=%.4f epoch=%" PRIu64 "\n",
+                s->zr_sensor_gain_code, s->zr_sensor_hcg, f, s->zr_sensor_gain_epoch);
+    }
+}
+
+static void zr_sensor_serial_word(NikonZ9State *s, uint8_t b)
+{
+    double ref, step, hcgmul;
+    if (!zr_sensor_gain_params(&ref, &step, &hcgmul) && !s->zr_lv_ae_model && !zr_sensor_reg_trace()) {
+        return;
+    }
+    if (b == 0x81 && s->zr_sensor_tx_len >= 3) {
+        zr_sensor_tx_commit(s);
+    }
+    if (s->zr_sensor_tx_len < sizeof(s->zr_sensor_tx)) {
+        s->zr_sensor_tx[s->zr_sensor_tx_len++] = b;
+    }
+    /* A transaction is applied when the next one starts (the firmware sends
+     * the group-hold release 0x006a=0 after every gain update in a frame). */
 }
 
 static bool serial_enable(NikonZ9State *s, unsigned ch)
@@ -9199,8 +10541,14 @@ static bool serial_enable(NikonZ9State *s, unsigned ch)
         p->active = true;
         p->word_bits = bits;
         serial_pio_update(s, ch);
-        fprintf(stderr, "Z9_SERIAL PIO enabled ch=%u bits=%u mask=%x thresholds=%x; external clock required\n",
-                ch, bits, s->serial_config[ch][9], s->serial_config[ch][8]);
+        if (!s->zr_serial_autoclock_model || ch >= 32 ||
+            !(s->zr_serial_pio_logged_mask & (1u << ch))) {
+            if (ch < 32) {
+                s->zr_serial_pio_logged_mask |= 1u << ch;
+            }
+            fprintf(stderr, "Z9_SERIAL PIO enabled ch=%u bits=%u mask=%x thresholds=%x; external clock required\n",
+                    ch, bits, s->serial_config[ch][9], s->serial_config[ch][8]);
+        }
         return true;
     }
     /* First supported mode: original single-transfer, fixed FIFO, 16-bit
@@ -9225,14 +10573,22 @@ static bool serial_enable(NikonZ9State *s, unsigned ch)
         }
     }
     if (tx < 0 || rx < 0 || tx == rx) {
+        if (s->zr_lens_model && ch == 3) {
+            return true; /* PDMA may be armed right after 0x3c=1 */
+        }
         return false;
     }
     uint32_t *a = s->peripheral24[tx], *b = s->peripheral24[rx];
     /* MS=2, TW=1 -> 16 bits (not bytes); FD/FS select fixed FIFO address.
-     * IS identifies the request, BT/BC=0 is one unit per request. */
+     * IS identifies the request, BT/BC=0 is one unit per request.
+     * On ZR lens ch3, 2-phase commands may use fixed TX filler (FS=1 -> 0x27)
+     * or fixed RX discard (FD=1 -> 0x27). */
+    bool tx_mode_ok = (a[1] & ~0x001f0000u) == 0x25000000 ||
+                      (s->zr_lens_model && ch == 3 && (a[1] & ~0x001f0000u) == 0x27000000);
+    bool rx_mode_ok = (b[1] & ~0x001f0000u) == 0x26000000 ||
+                      (s->zr_lens_model && ch == 3 && (b[1] & ~0x001f0000u) == 0x27000000);
     if ((a[0] & 0x40ff0000) || (b[0] & 0x40ff0000) ||
-        (a[1] & ~0x001f0000u) != 0x25000000 ||
-        (b[1] & ~0x001f0000u) != 0x26000000 ||
+        !tx_mode_ok || !rx_mode_ok ||
         (a[2] & ~0x404u) || (b[2] & ~0x404u) || a[3] || b[3] ||
         (a[0] & 0xffff) != (b[0] & 0xffff) ||
         !(s->peripheral_global[tx / 8] & 0x80000000) ||
@@ -9253,6 +10609,19 @@ static bool serial_enable(NikonZ9State *s, unsigned ch)
     s->serial_transfer[ch] = next;
     if (!serial_refill(s, ch)) {
         return false;
+    }
+    if (zr_serial_tx_trace_mask() & (1u << ch)) {
+        uint8_t frame[256];
+        unsigned fb = MIN((unsigned)sizeof(frame), next.units * 2);
+        if (address_space_read(&address_space_memory, next.src,
+                               MEMTXATTRS_UNSPECIFIED, frame, fb) == MEMTX_OK) {
+            char hex[2 * sizeof(frame) + 1];
+            for (unsigned k = 0; k < fb; k++) {
+                snprintf(hex + 2 * k, 3, "%02x", frame[k]);
+            }
+            fprintf(stderr, "ZR_SERIAL_TXDMA t=%" PRId64 " ch=%u units=%u data=%s\n",
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), ch, next.units, hex);
+        }
     }
     fprintf(stderr, "Z9_SERIAL pending ch=%u units=%u bits=16 bytes=%u "
             "tx=%" PRIx64 " rx=%" PRIx64 " txdma=%d rxdma=%d; external clock required\n",
@@ -9407,6 +10776,644 @@ static void serial_write_peer_schedule(NikonZ9State *s, unsigned ch)
         timer_mod(s->serial_write_peer_timer,
                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000);
     }
+    if (s->zr_serial_autoclock_model && ch < 11 &&
+            !(s->zr_mcu_peer_model && (ch == 0 || ch == 1)) &&
+            !(s->zr_lens_model && ch == 3)) {
+        Z9SerialPIO *pz = &s->serial_pio[ch];
+        if (pz->active && pz->tx_queued && pz->rx_queued < 64) {
+            timer_mod(s->zr_serial_autoclock_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000);
+        }
+    }
+}
+
+/* ZR native bring-up: self-driving clock for the write-only PIO channels
+ * (channel 2 audio control, channel 8 body link) without a host peer or a
+ * baked descriptor. It only drains queued TX words and returns discarded
+ * zero RX, exactly like the external WritePeer, so the native driver's
+ * full-duplex exchange completes. No firmware/RAM/flag/PC edits. Gated on
+ * ZR at machine creation; polls while enabled. */
+static void zr_serial_autoclock_tick(void *opaque)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(opaque);
+    if (!s->zr_serial_autoclock_model) {
+        return;
+    }
+    bool did = false;
+    for (unsigned ch = 0; ch < 11; ch++) {
+        /* When the in-C body-MCU peer is active, it owns ch0 (TX) and ch1 (RX).
+         * Peripheral WritePeer channels are PIO ch2 (audio), ch8, ch9. */
+        if (s->zr_mcu_peer_model && (ch == 0 || ch == 1)) {
+            continue;
+        }
+        if (s->zr_lens_model && ch == 3) {
+            continue;
+        }
+        Z9SerialPIO *p = &s->serial_pio[ch];
+        if (p->active) {
+            if (!p->tx_queued || p->rx_queued >= 64) {
+                continue;
+            }
+            did = true;
+            unsigned count = MIN(p->tx_queued, 64 - p->rx_queued);
+            for (unsigned n = 0; n < count; n++) {
+                p->tx_head = (p->tx_head + 1) % ARRAY_SIZE(p->tx);
+                p->tx_queued--;
+                p->rx[(p->rx_head + p->rx_queued) % ARRAY_SIZE(p->rx)] = 0;
+                p->rx_queued++;
+                p->clocked++;
+            }
+            serial_pio_update(s, ch);
+            continue;
+        }
+        /* Do not drive unrelated DMA channels (e.g. ch7) when MCU peer is active:
+         * the working harness never clocks ch7 DMA. */
+        if (s->zr_mcu_peer_model) {
+            continue;
+        }
+        Z9SerialTransfer *t = &s->serial_transfer[ch];
+        if (!(s->serial_config[ch][7] & 1) || !t->linked || !t->queued ||
+            t->received >= t->units) {
+            continue;
+        }
+        if (ch == 7 && t->received == 0 && getenv("ZR_CH7_VERBOSE")) {
+            uint8_t frame[152];
+            unsigned fb = MIN((unsigned)sizeof(frame), t->units * 2);
+            if (address_space_read(&address_space_memory, t->src,
+                                   MEMTXATTRS_UNSPECIFIED, frame, fb) == MEMTX_OK) {
+                static unsigned zr_dbg_ch7;
+                if (zr_dbg_ch7 < 64) {
+                    char hex[2 * 32 + 1];
+                    unsigned hn = MIN(32u, fb);
+                    for (unsigned k = 0; k < hn; k++) {
+                        snprintf(hex + 2 * k, 3, "%02x", frame[k]);
+                    }
+                    fprintf(stderr, "ZR_CH7_TX #%u src=%llx units=%u fam=%02x sub=%02x "
+                            "len=%u first32=%s\n", zr_dbg_ch7++,
+                            (unsigned long long)t->src, t->units, frame[0], frame[1],
+                            (unsigned)(frame[2] | (frame[3] << 8)), hex);
+                }
+            }
+        }
+        unsigned count = MIN(t->queued, t->units - t->received);
+        for (unsigned n = 0; n < count; n++) {
+            uint8_t zero[2] = { 0, 0 };
+            if (address_space_write(&address_space_memory, t->dst + 2 * t->received,
+                                    MEMTXATTRS_UNSPECIFIED, zero, 2) != MEMTX_OK) {
+                break;
+            }
+            t->head = (t->head + 1) % ARRAY_SIZE(t->tx_fifo);
+            t->queued--;
+            t->received++;
+            pdma_progress(s, t->rxch, t->units - t->received);
+            if (!serial_refill(s, ch)) {
+                break;
+            }
+        }
+    }
+    /* Event-driven via serial_write_peer_schedule (1us) when PIO TX arrives;
+     * sparse 5ms fallback keeps icount main-loop overhead near zero. */
+    timer_mod(s->zr_serial_autoclock_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (did ? 50000 : 5000000));
+}
+
+static bool get_zr_serial_autoclock_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_serial_autoclock_model;
+}
+
+static void set_zr_serial_autoclock_model(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!object_dynamic_cast(obj, MACHINE_TYPE_NAME("nikon-zr-lab")) ||
+        s->image_ram.ram || s->image_ram.rom_device) {
+        error_setg(errp, "zr-serial-autoclock-model requires ZR at machine creation");
+        return;
+    }
+    s->zr_serial_autoclock_model = value;
+}
+
+/* ZR native bring-up: in-C body-MCU peer on serial ch0 (TX) / ch1 (RX) PIO.
+ * Ports zr-qemu tools/zr/service_z9_mcu.py + deliver_mcu_frame.py + mcu_frames.py into
+ * a free-running hardware state machine (no breakpoints, no RAM/flag/PC edits).
+ * GPIO handshake:
+ *   tx_ready = syscon 0x100c bit2 + GIC SPI 57 (zr_mcu_tx_irq)
+ *   tx_ack   = syscon 0x1010 bit3 + GIC SPI 57 (zr_mcu_tx_irq)
+ *   rx_ready = syscon 0x100c bit3 + GIC SPI 58 (zr_mcu_rx_irq) */
+enum {
+    ZR_MCU_BOOT_WAIT = 0,
+    ZR_MCU_IDLE,
+    ZR_MCU_RX_INVITE,
+    ZR_MCU_RX_XFER,
+    ZR_MCU_RX_RETIRE,
+    ZR_MCU_TX_INVITE,
+    ZR_MCU_TX_XFER,
+    ZR_MCU_TX_WAIT_CLOSE,
+    ZR_MCU_TX_ACK_RETIRE,
+};
+
+static void zr_mcu_enqueue_rx(NikonZ9State *s, uint8_t family,
+                              const uint8_t *body, uint16_t body_len)
+{
+    if (s->zr_mcu_rx_count >= ARRAY_SIZE(s->zr_mcu_rx_queue)) {
+        return;
+    }
+    unsigned slot = (s->zr_mcu_rx_head + s->zr_mcu_rx_count) %
+                    ARRAY_SIZE(s->zr_mcu_rx_queue);
+    uint8_t *pkt = s->zr_mcu_rx_queue[slot];
+    memset(pkt, 0, 256);
+    pkt[0] = family;
+    pkt[1] = 1; /* channel 1 */
+    pkt[2] = body_len & 0xff;
+    pkt[3] = (body_len >> 8) & 0xff;
+    if (body_len > 240) {
+        body_len = 240;
+    }
+    memcpy(pkt + 8, body, body_len);
+    pkt[0xfc] = 1;
+    pkt[0xfd] = 1;
+    uint32_t sum = 0;
+    for (unsigned i = 0; i < 0xff; i++) {
+        sum += pkt[i];
+    }
+    pkt[0xff] = (~sum) & 0xff;
+    s->zr_mcu_rx_count++;
+}
+
+static void zr_mcu_boot_seed(NikonZ9State *s)
+{
+    /* 1. Power status (family=1, enum2: body[0]=3, body[0x1c]=2) */
+    uint8_t status[128] = { 0 };
+    status[0] = 3;
+    status[0x1c] = 2;
+    zr_mcu_enqueue_rx(s, 1, status, sizeof(status));
+
+    /* 2. Battery status (family=4, zero: body[0]=3, body[4]=0) */
+    uint8_t battery[112] = { 0 };
+    battery[0] = 3;
+    zr_mcu_enqueue_rx(s, 4, battery, sizeof(battery));
+
+    /* 3. RTC status (family=7, 2026-10-10T12:34:56). body[12]=1 = clock set
+     *    (parser 0x4120c338 -> clock state 2, like a configured camera; with 0
+     *    setting 0x2917 greys out VIDEO > Timecode). ZR_RTC_UNSET=1 restores
+     *    the old "clock not set" seed. */
+    uint8_t rtc[14] = { 1, 0, 0, 0, 26, 9, 9, 12, 34, 56, 0, 0, 1, 0 };
+    if (getenv("ZR_RTC_UNSET")) {
+        rtc[12] = 0;
+    }
+    memcpy(s->zr_clock, rtc, sizeof(rtc));
+    s->zr_next_rtc_ns = getenv("ZR_RTC_TICK") ?
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND : 0;
+    zr_mcu_enqueue_rx(s, 7, rtc, sizeof(rtc));
+
+    /* 4. Initial key state (family=2, body[0]=1, body[4]=1, selector57=2 photo,
+     *    1 video with zr-boot-video=on) */
+    uint8_t keys[124] = { 0 };
+    keys[0] = 1;
+    keys[4] = 1;
+    keys[0x57] = s->zr_boot_video ? 1 : 2;
+    zr_mcu_enqueue_rx(s, 2, keys, sizeof(keys));
+
+    /* 5. Optional synthetic Z-mount lens attach notification (family=13, 0x91) */
+    if (s->zr_lens_model && s->zr_lens_attached) {
+        uint8_t lens[16] = { 0 };
+        lens[0] = 0x91;
+        lens[12] = 1;
+        zr_mcu_enqueue_rx(s, 13, lens, sizeof(lens));
+    }
+}
+
+static void zr_mcu_queue_reply(NikonZ9State *s, const uint8_t wire[256])
+{
+    uint8_t family = wire[0];
+    uint8_t kind = wire[8];
+    uint16_t len = wire[2] | ((uint16_t)wire[3] << 8);
+    if (getenv("ZR_MCU_VERBOSE")) {
+        fprintf(stderr, "ZR_MCU_TX #%llu fam=%u route=%u type=%u len=%u b12=%u\n",
+                (unsigned long long)s->zr_mcu_tx_frames, family, wire[1], kind,
+                len, wire[12]);
+        if (family != 10) {
+            fprintf(stderr, "ZR_MCU_TX_BODY fam=%u:", family);
+            for (unsigned i = 8; i < 8 + MIN(len, 64u); i++) { fprintf(stderr, " %02x", wire[i]); }
+            fputc('\n', stderr);
+        }
+    }
+    /* C2.00 RTC Set (3) and alarm (5). The guest waits for both
+     * acknowledgements. Only Set changes the virtual civil time.
+     * Fields use a year offset and zero-based month/day. Never touch
+     * the host clock or store a guest value outside the running VM. */
+    if (s->zr_next_rtc_ns && family == 7 && (kind == 3 || kind == 5) && len == 10) {
+        uint8_t ack[5] = { kind + 1, 0, 0, 0, 2 };
+        uint8_t rtc[14] = { 1, 0, 0, 0 };
+        if (kind == 3) {
+            unsigned year = 2000 + wire[12], month = wire[13] + 1;
+            unsigned day = wire[14] + 1;
+            if (year > 2099 || !g_date_valid_dmy(day, month, year) ||
+                wire[15] > 23 || wire[16] > 59 || wire[17] > 59) {
+                ack[4] = 0;
+            } else {
+                memcpy(rtc + 4, wire + 12, 6);
+                rtc[12] = 1;
+            }
+        }
+        zr_mcu_enqueue_rx(s, family, ack, sizeof(ack));
+        if (rtc[12]) {
+            memcpy(s->zr_clock, rtc, sizeof(rtc));
+            s->zr_next_rtc_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND;
+            zr_mcu_enqueue_rx(s, family, rtc, sizeof(rtc));
+        }
+    } else if (family == 13 && kind >= 1 && kind <= 4) {
+        uint8_t body[16] = { 0 };
+        body[0] = 0x80 | kind;
+        body[4] = wire[12];
+        zr_mcu_enqueue_rx(s, family, body, sizeof(body));
+    } else if (s->zr_lens_model && family == 13 && kind == 5) {
+        uint8_t body[16] = { 0 };
+        body[0] = 0x85;
+        body[4] = wire[12];
+        body[12] = s->zr_lens_attached ? 1 : 0;
+        zr_mcu_enqueue_rx(s, family, body, sizeof(body));
+    } else if (family == 1 && kind == 8 && len == 5 && wire[12] < 12) {
+        uint8_t body[5] = { 9, 0, 0, 0, wire[12] };
+        zr_mcu_enqueue_rx(s, family, body, sizeof(body));
+    } else if (family == 1 && kind == 4) {
+        uint8_t body[5] = { 5, 0, 0, 0, 0 };
+        zr_mcu_enqueue_rx(s, family, body, sizeof(body));
+    } else if (family == 4 && kind == 2) {
+        /* Battery status query (class4/type2/count1, sent e.g. at VIDEO REC
+         * start): repeat the declared boot status, like
+         * zr-qemu tools/zr/zr_battery_query_peer.py does for the probe harness. */
+        uint8_t battery[112] = { 0 };
+        battery[0] = 3;
+        zr_mcu_enqueue_rx(s, 4, battery, sizeof(battery));
+    } else if (getenv("ZR_MCU_VERBOSE")) {
+        fprintf(stderr, "ZR_MCU_TX unanswered fam=%u type=%u len=%u\n", family, kind, len);
+    }
+}
+
+static void zr_mcu_peer_tick(void *opaque)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(opaque);
+    if (!s->zr_mcu_peer_model) {
+        return;
+    }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    /* Family 7 status advances the native RTC state machine after an ACK. */
+    if (s->zr_mcu_boot_seeded && s->zr_next_rtc_ns && now >= s->zr_next_rtc_ns &&
+        s->zr_mcu_rx_count < ARRAY_SIZE(s->zr_mcu_rx_queue) - 2) {
+        uint8_t *t = s->zr_clock;
+        s->zr_next_rtc_ns += NANOSECONDS_PER_SECOND;
+        if (++t[9] == 60) {
+            t[9] = 0;
+            if (++t[8] == 60) {
+                t[8] = 0;
+                if (++t[7] == 24) {
+                    t[7] = 0;
+                    if (++t[6] == g_date_get_days_in_month(t[5] + 1, 2000 + t[4])) {
+                        t[6] = 0;
+                        if (++t[5] == 12) {
+                            t[5] = 0;
+                            t[4] = (t[4] + 1) % 100;
+                        }
+                    }
+                }
+            }
+        }
+        zr_mcu_enqueue_rx(s, 7, t, sizeof(s->zr_clock));
+    }
+
+    /* Lower any pulsed GPIO IRQ after one tick so both edge and level
+     * interrupt configurations work without storming the ISR. */
+    if (s->zr_mcu_tx_irq_raised) {
+        qemu_set_irq(s->zr_mcu_tx_irq, 0);
+        s->zr_mcu_tx_irq_raised = false;
+    }
+    if (s->zr_mcu_rx_irq_raised) {
+        qemu_set_irq(s->zr_mcu_rx_irq, 0);
+        s->zr_mcu_rx_irq_raised = false;
+    }
+
+    switch (s->zr_mcu_state) {
+    case ZR_MCU_BOOT_WAIT:
+        if (!s->zr_mcu_boot_seeded) {
+            zr_mcu_boot_seed(s);
+            s->zr_mcu_boot_seeded = true;
+            s->zr_mcu_deadline_ns = now + 200000000LL; /* 200ms virtual settle */
+        }
+        if (now >= s->zr_mcu_deadline_ns) {
+            s->zr_mcu_state = ZR_MCU_IDLE;
+        }
+        break;
+
+    case ZR_MCU_IDLE:
+        if (s->zr_mcu_rx_count > 0) {
+            memcpy(s->zr_mcu_rx_frame, s->zr_mcu_rx_queue[s->zr_mcu_rx_head], 256);
+            s->zr_mcu_rx_head = (s->zr_mcu_rx_head + 1) %
+                                ARRAY_SIZE(s->zr_mcu_rx_queue);
+            s->zr_mcu_rx_count--;
+            s->zr_mcu_rx_pos = 0;
+            s->syscon[0x1010 / 4] &= ~0x8u;
+            s->syscon[0x100c / 4] = (s->syscon[0x100c / 4] | 0x8u) & ~0x4u;
+            qemu_set_irq(s->zr_mcu_rx_irq, 1);
+            s->zr_mcu_rx_irq_raised = true;
+            s->zr_mcu_deadline_ns = now + 50000000LL;
+            s->zr_mcu_state = ZR_MCU_RX_INVITE;
+            if (getenv("ZR_MCU_VERBOSE")) {
+                fprintf(stderr, "ZR_MCU_RX #%llu invite fam=%u type=%u\n",
+                        (unsigned long long)s->zr_mcu_rx_frames,
+                        s->zr_mcu_rx_frame[0], s->zr_mcu_rx_frame[8]);
+            }
+        } else {
+            s->syscon[0x1010 / 4] &= ~0x8u;
+            s->syscon[0x100c / 4] = (s->syscon[0x100c / 4] | 0x4u) & ~0x8u;
+            qemu_set_irq(s->zr_mcu_tx_irq, 1);
+            s->zr_mcu_tx_irq_raised = true;
+            s->zr_mcu_deadline_ns = now + 50000000LL;
+            s->zr_mcu_state = ZR_MCU_TX_INVITE;
+        }
+        break;
+
+    case ZR_MCU_RX_INVITE:
+        if (s->serial_pio[1].active) {
+            s->zr_mcu_state = ZR_MCU_RX_XFER;
+            /* fall through on next tick */
+        } else if (now >= s->zr_mcu_deadline_ns) {
+            qemu_set_irq(s->zr_mcu_rx_irq, 1);
+            s->zr_mcu_rx_irq_raised = true;
+            s->zr_mcu_deadline_ns = now + 50000000LL;
+        }
+        break;
+
+    case ZR_MCU_RX_XFER: {
+        Z9SerialPIO *p = &s->serial_pio[1];
+        if (p->active && p->tx_queued && p->rx_queued < 64 &&
+            s->zr_mcu_rx_pos < 256) {
+            unsigned avail = (256 - s->zr_mcu_rx_pos) / 2;
+            unsigned count = MIN(MIN(p->tx_queued, 64 - p->rx_queued), avail);
+            for (unsigned n = 0; n < count; n++) {
+                uint16_t word = s->zr_mcu_rx_frame[s->zr_mcu_rx_pos] |
+                                ((uint16_t)s->zr_mcu_rx_frame[s->zr_mcu_rx_pos + 1] << 8);
+                s->zr_mcu_rx_pos += 2;
+                p->tx_head = (p->tx_head + 1) % ARRAY_SIZE(p->tx);
+                p->tx_queued--;
+                p->rx[(p->rx_head + p->rx_queued) % ARRAY_SIZE(p->rx)] = word;
+                p->rx_queued++;
+                p->clocked++;
+            }
+            serial_pio_update(s, 1);
+            if (s->zr_mcu_rx_pos == 256) {
+                s->syscon[0x100c / 4] &= ~0x8u;
+                s->zr_mcu_rx_frames++;
+                s->zr_mcu_deadline_ns = 0;
+                s->zr_mcu_state = ZR_MCU_RX_RETIRE;
+                if (getenv("ZR_MCU_VERBOSE")) {
+                    fprintf(stderr, "ZR_MCU_RX #%llu sent\n",
+                            (unsigned long long)(s->zr_mcu_rx_frames - 1));
+                }
+            }
+        }
+        break;
+    }
+
+    case ZR_MCU_RX_RETIRE:
+        if (!s->serial_pio[1].active) {
+            if (s->zr_mcu_deadline_ns == 0) {
+                /* Give firmware time to run rx_after_flag_clear (and extra
+                 * settle after power-status frame #0 before battery frame). */
+                int64_t gap = (s->zr_mcu_rx_frames == 1) ? 50000000LL : 5000000LL;
+                s->zr_mcu_deadline_ns = now + gap;
+            } else if (now >= s->zr_mcu_deadline_ns) {
+                s->zr_mcu_state = ZR_MCU_IDLE;
+            }
+        }
+        break;
+
+    case ZR_MCU_TX_INVITE:
+        if (s->serial_pio[0].active) {
+            s->syscon[0x100c / 4] &= ~0x4u;
+            s->zr_mcu_tx_pos = 0;
+            s->zr_mcu_state = ZR_MCU_TX_XFER;
+        } else if (s->zr_mcu_rx_count > 0) {
+            s->syscon[0x100c / 4] &= ~0x4u;
+            s->zr_mcu_state = ZR_MCU_IDLE;
+        } else if (now >= s->zr_mcu_deadline_ns) {
+            qemu_set_irq(s->zr_mcu_tx_irq, 1);
+            s->zr_mcu_tx_irq_raised = true;
+            s->zr_mcu_deadline_ns = now + 50000000LL;
+        }
+        break;
+
+    case ZR_MCU_TX_XFER: {
+        Z9SerialPIO *p = &s->serial_pio[0];
+        if (p->active && p->tx_queued && p->rx_queued < 64 &&
+            s->zr_mcu_tx_pos < 256) {
+            unsigned avail = (256 - s->zr_mcu_tx_pos) / 2;
+            unsigned count = MIN(MIN(p->tx_queued, 64 - p->rx_queued), avail);
+            for (unsigned n = 0; n < count; n++) {
+                uint16_t w = p->tx[p->tx_head];
+                s->zr_mcu_tx_frame[s->zr_mcu_tx_pos++] = w & 0xff;
+                s->zr_mcu_tx_frame[s->zr_mcu_tx_pos++] = (w >> 8) & 0xff;
+                p->tx_head = (p->tx_head + 1) % ARRAY_SIZE(p->tx);
+                p->tx_queued--;
+                p->rx[(p->rx_head + p->rx_queued) % ARRAY_SIZE(p->rx)] = 0;
+                p->rx_queued++;
+                p->clocked++;
+            }
+            serial_pio_update(s, 0);
+            if (s->zr_mcu_tx_pos == 256) {
+                s->zr_mcu_state = ZR_MCU_TX_WAIT_CLOSE;
+            }
+        }
+        break;
+    }
+
+    case ZR_MCU_TX_WAIT_CLOSE:
+        if (!s->serial_pio[0].active) {
+            s->syscon[0x1010 / 4] |= 0x8u; /* tx_ack high */
+            qemu_set_irq(s->zr_mcu_tx_irq, 1);
+            s->zr_mcu_tx_irq_raised = true;
+            zr_mcu_queue_reply(s, s->zr_mcu_tx_frame);
+            s->zr_mcu_tx_frames++;
+            s->zr_mcu_deadline_ns = now + 5000000LL; /* hold tx_ack 5ms */
+            s->zr_mcu_state = ZR_MCU_TX_ACK_RETIRE;
+        }
+        break;
+
+    case ZR_MCU_TX_ACK_RETIRE:
+        if (now >= s->zr_mcu_deadline_ns) {
+            s->syscon[0x1010 / 4] &= ~0x8u; /* tx_ack low */
+            s->zr_mcu_state = ZR_MCU_IDLE;
+        }
+        break;
+    }
+
+    /* Adaptive tick: fast only while words are being clocked; otherwise a
+     * sparse poll (key input kicks the timer directly). */
+    bool busy = s->zr_mcu_state == ZR_MCU_RX_XFER || s->zr_mcu_state == ZR_MCU_TX_XFER ||
+                s->zr_mcu_tx_irq_raised || s->zr_mcu_rx_irq_raised;
+    timer_mod(s->zr_mcu_timer, now + (busy ? 200000LL : 2000000LL));
+}
+
+/* The audio DSP image is loaded to work RAM 0xa00000000 and started by the
+ * original 40eca75c, which clears 0xa00080000 and polls it (100 x 1 ms) for
+ * the DSP's "SSSS" ready word. Vendor DSP code is not executed here, so this
+ * optional model supplies only that ready word (first 120 virtual seconds);
+ * without it the audio encoder fails and VIDEO recording is interrupted once
+ * the muxer runs out of audio. No audio processing is claimed. */
+#define ZR_AUDIO_DSP_READY_ADDR 0xa00080000ULL
+static void zr_audio_dsp_tick(void *opaque)
+{
+    NikonZ9State *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t v = 1;
+    if (address_space_read(&address_space_memory, ZR_AUDIO_DSP_READY_ADDR,
+                           MEMTXATTRS_UNSPECIFIED, &v, 4) == MEMTX_OK && v == 0) {
+        uint32_t ready = cpu_to_le32(0x53535353);
+        address_space_write(&address_space_memory, ZR_AUDIO_DSP_READY_ADDR,
+                            MEMTXATTRS_UNSPECIFIED, &ready, 4);
+        s->zr_audio_dsp_writes++;
+    }
+    if (now < 120 * NANOSECONDS_PER_SECOND) {
+        timer_mod(s->zr_audio_dsp_timer, now + 500000);
+    }
+}
+
+static bool get_zr_audio_dsp_handshake(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_audio_dsp_handshake;
+}
+
+static void set_zr_audio_dsp_handshake(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    s->zr_audio_dsp_handshake = value;
+    if (value && !s->zr_audio_dsp_timer) {
+        s->zr_audio_dsp_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_audio_dsp_tick, s);
+        timer_mod(s->zr_audio_dsp_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500000);
+    }
+}
+
+/* Applied once the MAIN image is in RAM (polled every 1 ms virtual until the
+ * expected original word is present); a mismatch never writes anything. */
+static void zr_code_patch_tick(void *opaque)
+{
+    NikonZ9State *s = opaque;
+    bool pending = false;
+    for (unsigned i = 0; i < s->zr_code_patch_count; i++) {
+        if (s->zr_code_patch_applied & (1u << i)) {
+            continue;
+        }
+        uint32_t w = 0;
+        if (address_space_read(&address_space_memory, s->zr_code_patch_addr[i],
+                               MEMTXATTRS_UNSPECIFIED, &w, 4) == MEMTX_OK &&
+                le32_to_cpu(w) == s->zr_code_patch_old[i]) {
+            uint32_t n = cpu_to_le32(s->zr_code_patch_new[i]);
+            /* the MAIN image is a ROM device: plain writes are dropped */
+            address_space_write_rom(&address_space_memory, s->zr_code_patch_addr[i],
+                                    MEMTXATTRS_UNSPECIFIED, &n, 4);
+            s->zr_code_patch_applied |= 1u << i;
+            fprintf(stderr, "ZR_CODE_PATCH applied %#" PRIx64 ": %08x -> %08x (lab patch, guest RAM only)\n",
+                    s->zr_code_patch_addr[i], s->zr_code_patch_old[i], s->zr_code_patch_new[i]);
+        } else {
+            pending = true;
+        }
+    }
+    if (pending && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < 30 * NANOSECONDS_PER_SECOND) {
+        timer_mod(s->zr_code_patch_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+    }
+}
+
+static char *get_zr_code_patch(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    GString *o = g_string_new("");
+    for (unsigned i = 0; i < s->zr_code_patch_count; i++) {
+        g_string_append_printf(o, "%s%" PRIx64 ":%08x:%08x:%s", i ? "/" : "", s->zr_code_patch_addr[i],
+                               s->zr_code_patch_old[i], s->zr_code_patch_new[i],
+                               (s->zr_code_patch_applied & (1u << i)) ? "applied" : "pending");
+    }
+    return g_string_free(o, false);
+}
+
+static void set_zr_code_patch(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    g_auto(GStrv) items = g_strsplit(value, "/", -1);
+    unsigned n = 0;
+    for (unsigned i = 0; items[i] && *items[i]; i++) {
+        uint64_t a; uint32_t o, w; char extra;
+        if (n >= ARRAY_SIZE(s->zr_code_patch_addr) ||
+                sscanf(items[i], "%" SCNx64 ":%" SCNx32 ":%" SCNx32 "%c", &a, &o, &w, &extra) != 3 ||
+                (a & 3) || a < 0x40160000 || a >= 0x48000000) {
+            error_setg(errp, "zr-code-patch needs addr:old:new[/...] hex, aligned, in MAIN (max 8)");
+            return;
+        }
+        s->zr_code_patch_addr[n] = a; s->zr_code_patch_old[n] = o; s->zr_code_patch_new[n] = w; n++;
+    }
+    s->zr_code_patch_count = n;
+    s->zr_code_patch_applied = 0;
+    if (!s->zr_code_patch_timer) {
+        s->zr_code_patch_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_code_patch_tick, s);
+    }
+    timer_mod(s->zr_code_patch_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+}
+
+/* Diagnostic: write one 32-bit word into guest RAM (0xa00000000..0xa40000000 only,
+ * never code/ROM). "addr:value" hex. Used to test firmware state hypotheses. */
+static void set_zr_ram_poke(Object *obj, const char *value, Error **errp)
+{
+    uint64_t a; uint32_t v; char extra;
+    if (sscanf(value, "%" SCNx64 ":%" SCNx32 "%c", &a, &v, &extra) != 2 || (a & 3) ||
+        a < UINT64_C(0xa00000000) || a >= UINT64_C(0xa40000000)) {
+        error_setg(errp, "zr-ram-poke needs addr:value hex, aligned, in RAM 0xa00000000..0xa40000000");
+        return;
+    }
+    uint8_t b[4]; stl_le_p(b, v);
+    address_space_write(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED, b, 4);
+    (void)obj;
+}
+static char *get_zr_ram_poke(Object *obj, Error **errp) { return g_strdup(""); }
+
+static bool get_zr_boot_video(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_boot_video;
+}
+
+static void set_zr_boot_video(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (s->zr_mcu_boot_seeded) {
+        error_setg(errp, "zr-boot-video must be set before the MCU boot status is delivered");
+        return;
+    }
+    s->zr_boot_video = value;
+}
+
+static bool get_zr_mcu_input_hold(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_mcu_input_hold;
+}
+
+static void set_zr_mcu_input_hold(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z9_LAB(obj)->zr_mcu_input_hold = value;
+}
+
+static bool get_zr_mcu_peer_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_mcu_peer_model;
+}
+
+static void set_zr_mcu_peer_model(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!object_dynamic_cast(obj, MACHINE_TYPE_NAME("nikon-zr-lab")) ||
+        s->image_ram.ram || s->image_ram.rom_device) {
+        error_setg(errp, "zr-mcu-peer-model requires ZR at machine creation");
+        return;
+    }
+    s->zr_mcu_peer_model = value;
 }
 
 
@@ -9485,12 +11492,34 @@ static char *get_audio_register_state(Object *obj, Error **errp)
     NikonZ9State *s=NIKON_Z9_LAB(obj);
     return g_strdup_printf("{\"enabled\":%s,\"neutral_reset_input\":true,\"physical_reset_verified\":false,"
         "\"register_writes\":%"PRIu64",\"register_reads\":%"PRIu64",\"neutral_reset_reads\":%"PRIu64
-        ",\"program_writes\":%"PRIu64",\"phase\":%u,\"address\":%u,\"dsp_executed\":false,"
+        ",\"program_writes\":%"PRIu64",\"program_bursts\":%"PRIu64",\"phase\":%u,\"address\":%u,\"dsp_executed\":false,"
         "\"pcm_produced\":false,\"codec_identity_verified\":false,\"register415\":%u}",
         s->audio_register_retention ? "true" : "false",s->audio_register_writes,
-        s->audio_register_reads,s->audio_register_reset_reads,s->audio_program_writes,
+        s->audio_register_reads,s->audio_register_reset_reads,s->audio_program_writes,s->audio_program_bursts,
         s->audio_register_phase,s->audio_register_address,
         s->audio_register_map ? GPOINTER_TO_UINT(g_hash_table_lookup(s->audio_register_map,GUINT_TO_POINTER(0x415))) : 0);
+}
+
+static void audio_program_burst(NikonZ9State *s, uint64_t tx, unsigned total)
+{
+    g_autofree uint8_t *words = g_malloc(total * 2);
+    if (address_space_read(&address_space_memory, tx, MEMTXATTRS_UNSPECIFIED,
+                           words, total * 2) != MEMTX_OK ||
+            g_hash_table_size(s->audio_register_map) + total / 2 > 65536 ||
+            s->audio_register_address + total / 2 > 0x200000) {
+        s->serial_write_peer_fault = "unsupported-audio-program-burst";
+        fprintf(stderr, "Z9_SERIAL_WRITE_PEER rejected=%s; no clocks or success\n",
+                s->serial_write_peer_fault);
+        return;
+    }
+    for (unsigned i = 0; i < total / 2; i++) {
+        g_hash_table_insert(s->audio_register_map,
+            GUINT_TO_POINTER(s->audio_register_address + i),
+            GUINT_TO_POINTER(((uint32_t)lduw_le_p(words + 4 * i) << 16) | lduw_le_p(words + 4 * i + 2)));
+    }
+    s->audio_program_writes += total / 2;
+    s->audio_program_bursts++;
+    s->audio_register_phase = 0;
 }
 
 static void serial_write_peer_tick(void *opaque)
@@ -9535,12 +11564,20 @@ static void serial_write_peer_tick(void *opaque)
             }
         }
     }
-    if (!fault && s->audio_register_retention) {
+    /* ZR C2.00 downloads the audio DSP program as one even-length block of
+     * 16-bit words after the program-mode packet (C1.11: one 32-bit word per
+     * transfer). Retained like single program words; nothing executes. */
+    bool program_burst = !fault && s->audio_register_retention && s->audio_register_phase == 2 &&
+                         !rx && total > 2 && !(total & 1);
+    if (!fault && s->audio_register_retention && !program_burst) {
         if (total>2 || (rx && ((rx & 1) || ldl_le_p(descriptor+0x38)!=2 ||
                 !dma_ram_range(s,rx,4))) ||
                 address_space_read(&address_space_memory,tx,MEMTXATTRS_UNSPECIFIED,packet,total*2)!=MEMTX_OK ||
                 !audio_register_packet(s,packet,total,rx!=0,false)) {
             fault="unsupported-audio-register-packet";
+            fprintf(stderr,"Z9_AUDIO_REGISTER rejected total=%u rx=%d phase=%u address=%#x words=%04x %04x\n",
+                    total,rx!=0,s->audio_register_phase,s->audio_register_address,
+                    lduw_le_p(packet),total>1 ? lduw_le_p(packet+2) : 0);
         }
     }
     if (fault) {
@@ -9573,7 +11610,11 @@ static void serial_write_peer_tick(void *opaque)
                    g_ascii_xdigit_value(s->serial_last_tx[i * 2 + 1]);
     }
     if (s->audio_register_retention && p->clocked==total) {
-        audio_register_packet(s,packet,total,rx!=0,true);
+        if (program_burst) {
+            audio_program_burst(s,tx,total);
+        } else {
+            audio_register_packet(s,packet,total,rx!=0,true);
+        }
     }
     g_checksum_update(s->serial_write_peer_source_hash, source, n * 2);
     g_checksum_update(s->serial_write_peer_wire_hash, wire, n * 2);
@@ -10098,6 +12139,75 @@ static void set_capture_gpio_input(Object *obj, const char *value, Error **errp)
     s->gpio_irq_config[0][2] |= matched;
     s->capture_gpio_edges += ctpop32(matched);
     capture_gpio_update(s);
+}
+
+/* ZR native bring-up: QMP key injection into zr-mcu-peer-model (124-byte
+ * family=2 body as 248 hex chars). Mirrors shutter half/full contacts
+ * (body[7]/body[8]) onto capture-gpio-input when capture-gpio-model is on. */
+/* Diagnostic: enqueue one arbitrary MCU->SoC body, "family:hexbody". */
+static void set_zr_mcu_rx(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    unsigned family;
+    int off = 0;
+    if (!s->zr_mcu_peer_model || sscanf(value, "%u:%n", &family, &off) != 1 || family > 255 ||
+            (strlen(value + off) & 1) || strlen(value + off) > 2 * 248 || !strlen(value + off)) {
+        error_setg(errp, "zr-mcu-rx requires zr-mcu-peer-model and family:hexbody (1..248 bytes)");
+        return;
+    }
+    uint8_t body[248];
+    unsigned n = strlen(value + off) / 2;
+    for (unsigned i = 0; i < n; i++) {
+        int a = g_ascii_xdigit_value(value[off + 2 * i]), b = g_ascii_xdigit_value(value[off + 2 * i + 1]);
+        if (a < 0 || b < 0) {
+            error_setg(errp, "zr-mcu-rx requires valid hex");
+            return;
+        }
+        body[i] = (uint8_t)((a << 4) | b);
+    }
+    zr_mcu_enqueue_rx(s, family, body, n);
+    if (s->zr_mcu_timer) {
+        timer_mod(s->zr_mcu_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100000);
+    }
+}
+
+static void set_zr_mcu_key_input(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!s->zr_mcu_peer_model || !value || strlen(value) != 248) {
+        error_setg(errp, "zr-mcu-key-input requires zr-mcu-peer-model and 248 hex chars (124-byte body)");
+        return;
+    }
+    uint8_t body[124];
+    for (unsigned i = 0; i < sizeof(body); i++) {
+        int a = g_ascii_xdigit_value(value[2 * i]);
+        int b = g_ascii_xdigit_value(value[2 * i + 1]);
+        if (a < 0 || b < 0) {
+            error_setg(errp, "zr-mcu-key-input requires valid hex");
+            return;
+        }
+        body[i] = (uint8_t)((a << 4) | b);
+    }
+    s->zr_mcu_photo_mode = (body[0x57] == 2);
+    if (s->capture_gpio_model && s->capture_gpio_irq[0] &&
+        body[7] <= 1 && body[8] <= 1) {
+        char lvl[2] = { (char)('0' + (body[7] | (body[8] << 1))), '\0' };
+        set_capture_gpio_input(obj, lvl, NULL);
+    }
+    zr_mcu_enqueue_rx(s, 2, body, sizeof(body));
+    if (s->zr_mcu_timer) {
+        timer_mod(s->zr_mcu_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100000);
+    }
+}
+
+static char *get_zr_mcu_state(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    return g_strdup_printf(
+        "{\"enabled\":%s,\"state\":%u,\"tx_frames\":%" PRIu64
+        ",\"rx_frames\":%" PRIu64 ",\"rx_queued\":%u}",
+        s->zr_mcu_peer_model ? "true" : "false", s->zr_mcu_state,
+        s->zr_mcu_tx_frames, s->zr_mcu_rx_frames, s->zr_mcu_rx_count);
 }
 
 static char *get_capture_gpio_state(Object *obj, Error **errp)
@@ -10961,6 +13071,82 @@ static char *get_primary_empty_end_state(Object *obj, Error **errp)
         s->primary_empty_end_events, s->primary_empty_end_acks);
 }
 
+static long zr_stats_trace_left;
+static unsigned zr_lv_ae_records_limit(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("ZR_LV_AE_RECORDS");
+        n = e ? atoi(e) : 0;   /* default: all records as programmed (0 = no limit) */
+    }
+    return n;
+}
+static bool zr_lv_ae_kick_gated(void)
+{
+    static int g = -1;
+    if (g < 0) {
+        g = getenv("ZR_LV_AE_KICK") != NULL;
+    }
+    return g;
+}
+
+/* P9: exposure factor of the synthetic scene relative to the fixture as
+ * stored: the P3 analog gain (ZR_SENSOR_GAIN, Q16) when enabled, else 1. */
+static double zr_lv_ae_exposure_scale(NikonZ9State *s)
+{
+    /* Shutter: CMOS reg 0x0005/0x0006 (u16 LE) behaves as a Sony-style
+     * shutter start row SHR: exposure lines = VMAX - SHR. Observed in H.265
+     * UHD 29.97p: SHR 2 = 1/30, 1505 = 1/60, 0x0bb7 near 1/16000 -> VMAX
+     * ~3005 (ZR_LV_AE_VMAX overrides; other modes not calibrated).
+     * Reference exposure (factor 1 = fixture as stored) is VMAX/2 = 1/60. */
+    static double vmax = -1;
+    if (vmax < 0) {
+        const char *e = getenv("ZR_LV_AE_VMAX");
+        vmax = e && atof(e) > 16 ? atof(e) : 3005.0;
+    }
+    /* Scene brightness (ZR_LV_AE_SCENE, default 1 = fixture as stored).
+     * With record 0 only, H.265 UHD Auto settles at exactly 1/60 (SHR 1505). */
+    static double scene = -1;
+    if (scene < 0) {
+        const char *e = getenv("ZR_LV_AE_SCENE");
+        scene = e && atof(e) > 0 ? atof(e) : 1.0;
+    }
+    double f = scene;
+    unsigned shr = s->zr_sensor_regs[5] | s->zr_sensor_regs[6] << 8;
+    if (shr) {
+        double lines = vmax - shr;
+        if (lines < 1) {
+            lines = 1;
+        }
+        f *= lines / (vmax / 2);
+    }
+    if (s->zr_sensor_gain_q16) {
+        f *= s->zr_sensor_gain_q16 / 65536.0;      /* P3 law, same as the RAW payload */
+    } else {
+        /* Without ZR_SENSOR_GAIN: analog gain code reg 0x0040 (u16 LE),
+         * assumed log-linear: ISO 100 ~ 0x00c7, ISO 51200 ~ 0x0f00 (9 EV)
+         * -> ~405 codes/EV (ZR_LV_AE_GAIN=ref:step overrides). Needed so AE
+         * sees the shutter/gain trade-off; without it the loop limit-cycles. */
+        static double gref = -1, gstep = 405;
+        if (gref < 0) {
+            const char *e = getenv("ZR_LV_AE_GAIN");
+            gref = 199;
+            if (e) {
+                double a, b;
+                int n = sscanf(e, "%lf:%lf", &a, &b);
+                if (n >= 1) { gref = a; }
+                if (n >= 2 && b > 0) { gstep = b; }
+            }
+        }
+        unsigned code = s->zr_sensor_regs[0x40] | s->zr_sensor_regs[0x41] << 8;
+        if (code) {
+            f *= pow(2.0, ((double)code - gref) / gstep);
+        }
+    }
+    return f;
+}
+static void zr_stats_trace(NikonZ9State *s, const char *kind, hwaddr addr, uint64_t value);
+
 static bool statistics_active(NikonZ9State *s)
 {
     return s->statistics_model && s->statistics_timer && (s->engine150c_active & 8) &&
@@ -10979,15 +13165,23 @@ static void statistics_update(NikonZ9State *s)
     }
 }
 
+static void zr_scene_tick(NikonZ9State *s);
+static void zr_pdaf_frame_start(NikonZ9State *s);
+static void zr_pdaf_irq_update(NikonZ9State *s);
+
 static void statistics_tick(void *opaque)
 {
     NikonZ9State *s = opaque;
+    zr_scene_tick(s);
     const uint32_t *r = s->config150d_latched;
     unsigned bank = r[0x33c / 4] & 1;
     unsigned addr = bank ? 0x370 : 0x350;
     uint64_t encoded = r[addr / 4] | (uint64_t)r[(addr + 4) / 4] << 32;
     uint64_t target = encoded - UINT64_C(0x400000000);
     unsigned records = r[0x348 / 4] + 1;
+    if (zr_stats_trace_left != -1) {
+        zr_stats_trace(s, "TICK", 0x150d0348, r[0x348 / 4] | (uint64_t)statistics_active(s) << 32);
+    }
     if (!statistics_active(s) || s->statistics_pending) {
         return;
     }
@@ -10996,8 +13190,19 @@ static void statistics_tick(void *opaque)
      * the unclassified second half. Count/format fields are accepted only
      * in the observed states; not a generic 150d hardware specification.
      * 4118a854 is the original inverse of the setter's 4118a83c encoding. */
+    bool lv_video = s->zr_lv_ae_model && r[0x348 / 4] == 0x13;
+    bool lv_unmasked = s->zr_lv_ae_model && !(s->engine_150c_init[0x20c / 4] & 0x20);
+    if (lv_unmasked && !s->lv_ae_armed && zr_lv_ae_kick_gated()) {
+        /* P9: with the completion masked the firmware re-starts the engine
+         * (150c start bit3, lr 40eb9500) every frame and reads the buffer
+         * itself. Deliver exactly one result per start: no stray DMA after
+         * it stops kicking (REC transitions reuse that memory). */
+        s->lv_ae_idle++;
+        statistics_update(s);
+        return;
+    }
     if (r[0x310 / 4] != 3 || r[0x314 / 4] != 1 || r[0x340 / 4] != 1 ||
-        r[0x344 / 4] > 1 || (r[0x348 / 4] != 0x3f && r[0x348 / 4] != 0x27) ||
+        r[0x344 / 4] > 1 || (r[0x348 / 4] != 0x3f && r[0x348 / 4] != 0x27 && !lv_video) ||
         r[0x34c / 4] || r[0x3a8 / 4] != 1536 || encoded >> 34 != 3 ||
         (target & 31) || target < UINT64_C(0xa00000000) ||
         !dma_ram_range(s, target, (uint64_t)records * 1536)) {
@@ -11005,11 +13210,21 @@ static void statistics_tick(void *opaque)
         statistics_update(s);
         return;
     }
+    if (lv_video && zr_lv_ae_records_limit() && records > zr_lv_ae_records_limit()) {
+        records = zr_lv_ae_records_limit();
+    }
     uint8_t row[60];
+    double scale = s->zr_lv_ae_model ? zr_lv_ae_exposure_scale(s) : 1.0;
+    s->lv_ae_scale = scale;
     for (unsigned n = 0; n < records; n++) {
         for (unsigned y = 0; y < 12; y++) {
             for (unsigned x = 0; x < 30; x++) {
-                stw_le_p(row + x * 2, s->statistics_means[y][x]);
+                unsigned m = s->statistics_means[y][x];
+                if (scale != 1.0 && m > s->statistics_black) {
+                    double v = s->statistics_black + (m - s->statistics_black) * scale;
+                    m = v > s->statistics_white ? s->statistics_white : (unsigned)(v + 0.5);
+                }
+                stw_le_p(row + x * 2, m);
             }
             cpu_physical_memory_write(target + (uint64_t)n * 1536 + y * 64, row, sizeof(row));
         }
@@ -11019,9 +13234,22 @@ static void statistics_tick(void *opaque)
     s->statistics_bytes += (uint64_t)records * 720;
     s->statistics_records += records;
     s->statistics_last_records = records;
-    s->statistics_pending = 0x20;
     s->statistics_events++;
-    engine150c_stop_irq_update(s);
+    if (s->zr_lv_ae_model) {
+        s->lv_ae_frames++;
+    }
+    if (lv_unmasked) {
+        s->lv_ae_armed = false;
+        /* P9: the video LV keeps group1 bit5 masked and never acknowledges
+         * it (observed: mask e0240048, no W1C of 0x20); it picks the DMA
+         * result up on its own frame events. Do not latch an unmasked-away
+         * cause that would stop the engine after one frame. */
+        s->lv_ae_unmasked++;
+        statistics_update(s);
+    } else {
+        s->statistics_pending = 0x20;
+        engine150c_stop_irq_update(s);
+    }
     if (s->statistics_frames <= 4) {
         fprintf(stderr, "Z9_STATISTICS_DMA frame=%" PRIu64 " target=%" PRIx64
                 " records=%u bytes=%u group1=20; Bayer-derived software-view means, not full ISP\n",
@@ -11067,6 +13295,8 @@ static void statistics_load(NikonZ9State *s)
         }
     }
     s->statistics_source_samples = (uint64_t)w * h;
+    s->statistics_black = black;
+    s->statistics_white = white;
     if (s->raw_pipeline_model) {
         s->raw_pixels = nikon_raw_pixels_new((const uint8_t *)raw + 32, w, h, black, white);
         if (!s->raw_pixels) {
@@ -11077,6 +13307,13 @@ static void statistics_load(NikonZ9State *s)
     s->statistics_raw_sha256 = g_compute_checksum_for_data(G_CHECKSUM_SHA256, (const guchar *)raw, size);
     s->statistics_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, statistics_tick, s);
 }
+
+#define ZR_SCENE_IMPL
+#include "nikon-zr-scene.h"
+#define ZR_FACE_DETECT_IMPL
+#include "nikon-zr-face-detect.h"
+#define ZR_PDAF_IMPL
+#include "nikon-zr-pdaf.h"
 
 static bool get_statistics_model(Object *obj, Error **errp)
 {
@@ -11150,6 +13387,1167 @@ static void set_zr_primary_bank1_input(Object *obj, const char *value, Error **e
     s->zr_primary_bank1_inputs++;
     s->zr_primary_bank1_pending |= bits;
     zr_primary_bank1_irq_update(s);
+}
+
+/* ZR native bring-up: 10ms virtual self-drive for auxiliary/bank1/global0
+ * sensor timing inputs (folds probe_zr_mcu.py L1178-1211 into C). */
+static void zr_sensor_selfdrive_tick(void *opaque)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(opaque);
+    if (!s->zr_sensor_selfdrive_model) {
+        return;
+    }
+    if (s->zr_primary_bank1_model && s->zr_primary_bank1_irq &&
+        (s->engine150c_active & 2) && !(s->engine150c_stop_requested & 2)) {
+        s->zr_primary_bank1_inputs++;
+        s->zr_primary_bank1_pending |= 0x60;
+        zr_primary_bank1_irq_update(s);
+    }
+    if (s->event1508_aux_model && s->event_aux0_irq) {
+        unsigned bits = s->event_capture_config_1508[0][0x10c / 4] & 3;
+        if (bits) {
+            s->event_aux0_pending |= bits;
+            s->event_aux0_inputs++;
+            event_aux0_update_irq(s);
+        }
+    }
+    if (s->event1508_aux1_model && s->event_aux1_irq &&
+        (s->event_capture_config_1508[1][0x10c / 4] & 1)) {
+        s->event_aux1_pending |= 1;
+        s->event_aux1_inputs++;
+        event_aux1_update_irq(s);
+    }
+    if (s->event1508_global0_model && s->event_global0_irq) {
+        uint32_t gmask = s->event_extended_1508[0x50 / 4];
+        if (s->event1508_global0_bit26_model && (gmask & 0x04000000)) {
+            s->event_global0_pending |= 0x04000000;
+            s->event_global0_inputs++;
+            event_global0_update_irq(s);
+        }
+        if (s->event1508_global0_bit10_model && (gmask & 0x400)) {
+            s->event_global0_pending |= 0x400;
+            s->event_global0_inputs++;
+            event_global0_update_irq(s);
+        }
+    }
+    timer_mod(s->zr_sensor_selfdrive_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 10000000LL);
+}
+
+static bool get_zr_sensor_selfdrive_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_sensor_selfdrive_model;
+}
+
+static void set_zr_sensor_selfdrive_model(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!object_dynamic_cast(obj, MACHINE_TYPE_NAME("nikon-zr-lab")) ||
+        s->image_ram.ram || s->image_ram.rom_device) {
+        error_setg(errp, "zr-sensor-selfdrive-model requires ZR at machine creation");
+        return;
+    }
+    s->zr_sensor_selfdrive_model = value;
+}
+
+static char *get_zr_still_scene_state(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    return g_strdup_printf("{\"enabled\":%s,\"aux3200_reads\":%" PRIu64 ",\"aux43xx_reads\":%" PRIu64
+        ",\"r19bc_reads\":[%" PRIu64 ",%" PRIu64 "],\"histogram_reads\":%" PRIu64
+        ",\"histogram_frames\":%" PRIu64 ",\"statistics_frames\":%" PRIu64 ",\"statistics_rejects\":%" PRIu64 "}",
+        s->zr_still_scene ? "true" : "false", s->aux_reads_by_window[0], s->aux_reads_by_window[1],
+        s->primary19bc_result_reads[0], s->primary19bc_result_reads[1], s->raw_histogram_reads,
+        s->raw_histogram_frames, s->statistics_frames, s->statistics_rejects);
+}
+
+static bool get_zr_lv_ae_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_lv_ae_model;
+}
+
+static void set_zr_lv_ae_model(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z9_LAB(obj)->zr_lv_ae_model = value;
+}
+
+static char *get_zr_lv_ae_state(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    return g_strdup_printf("{\"enabled\":%s,\"frames\":%" PRIu64 ",\"unmasked\":%" PRIu64
+        ",\"kicks\":%" PRIu64 ",\"idle\":%" PRIu64 ",\"scale\":%.4f,\"gain_code\":%u,\"hcg\":%u,\"statistics_frames\":%" PRIu64
+        ",\"rejects\":%" PRIu64 ",\"pending\":%u,\"mask20c\":%u,\"shr\":%u,\"shr2\":%u,\"r34\":%u,\"r5e\":%u}",
+        s->zr_lv_ae_model ? "true" : "false", s->lv_ae_frames, s->lv_ae_unmasked, s->lv_ae_kicks, s->lv_ae_idle, s->lv_ae_scale,
+        s->zr_sensor_regs[0x40] | s->zr_sensor_regs[0x41] << 8, s->zr_sensor_regs[0x5a],
+        s->statistics_frames, s->statistics_rejects, s->statistics_pending, s->engine_150c_init[0x20c / 4],
+        s->zr_sensor_regs[5] | s->zr_sensor_regs[6] << 8, s->zr_sensor_regs[0xb] | s->zr_sensor_regs[0xc] << 8,
+        s->zr_sensor_regs[0x34], s->zr_sensor_regs[0x5e]);
+}
+
+/* After a NOR log replay, so a section stored by the firmware wins. */
+static void zr_nor_lv_section_tick(void *opaque)
+{
+    NikonZ9State *s = opaque;
+    uint8_t *media = memory_region_get_ram_ptr(&s->image_ram);
+    if (zr_nor_lv_section_frame(media, memory_region_size(&s->image_ram))) {
+        memory_region_set_dirty(&s->image_ram, ZR_NOR_LV_COPY0, ZR_NOR_LV_SIZE);
+        s->zr_nor_lv_section_framed = true;
+    }
+}
+
+static bool get_zr_nor_lv_section_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_nor_lv_section_model;
+}
+
+static void set_zr_nor_lv_section_model(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z9_LAB(obj)->zr_nor_lv_section_model = value;
+}
+
+static bool get_zr_nor_lv_section_framed(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_nor_lv_section_framed;
+}
+
+static bool get_zr_photo_capture_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_photo_capture_model;
+}
+
+static void set_zr_photo_capture_model(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z9_LAB(obj)->zr_photo_capture_model = value;
+}
+
+static char *get_zr_photo_capture_delay_ms(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    return g_strdup_printf("%u", s->zr_photo_capture_delay_ms ? s->zr_photo_capture_delay_ms : 1500);
+}
+
+static void set_zr_photo_capture_delay_ms(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    unsigned long v = strtoul(value, NULL, 0);
+    if (v > 30000) {
+        error_setg(errp, "zr-photo-capture-delay-ms requires 0..30000");
+        return;
+    }
+    s->zr_photo_capture_delay_ms = v ? v : 1;
+}
+
+static bool get_zr_still_scene(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_still_scene;
+}
+
+static void set_zr_still_scene(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    s->zr_still_scene = value;
+}
+
+/* ZR native bring-up: optional English UI cached preference (folds
+ * zr-qemu tools/zr/zr_ui_language_input.py into C without GDB breakpoints). Watches
+ * 0xa040a3ca8 during early boot and replaces baseline 29 (Japanese) with 4
+ * (English) once before ui_language_initialization (0x403fdc14) consumes it. */
+static void zr_ui_english_tick(void *opaque)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(opaque);
+    if (!s->zr_ui_english_model || s->zr_ui_english_applied) {
+        return;
+    }
+    /* 1. Map baseline code 29 -> locale 1 (English) in the in-RAM copy of the
+     *    30-entry language table at 0x42bddde4 so ui_language_initialization
+     *    (0x403fdc14) selects English deterministically with zero timing race.
+     *    No file on disk is modified. */
+    uint8_t *img = memory_region_get_ram_ptr(&s->image_ram);
+    if (img) {
+        uint8_t *tbl = img + (0x42bddde4u - 0x40000000u);
+        for (unsigned i = 0; i < 30; i++) {
+            uint8_t *e = tbl + i * 8;
+            if (ldl_le_p(e) == 29 && ldl_le_p(e + 4) == 0) {
+                stl_le_p(e + 4, 1);
+                memory_region_set_dirty(&s->image_ram, 0x02bddde4u + i * 8, 8);
+            }
+        }
+    }
+    /* 2. Once the guest populates the language preference cache at 0xa040a3ca8
+     *    with baseline 29, also update it to 4 (English) so Setup -> Language
+     *    reflects English. */
+    uint32_t v = 0;
+    if (address_space_read(&address_space_memory, 0xa040a3ca8ULL,
+                           MEMTXATTRS_UNSPECIFIED, &v, 4) == MEMTX_OK) {
+        uint32_t code = le32_to_cpu(v);
+        if (code == 29) {
+            uint32_t eng = cpu_to_le32(4);
+            address_space_write(&address_space_memory, 0xa040a3ca8ULL,
+                                MEMTXATTRS_UNSPECIFIED, &eng, 4);
+            s->zr_ui_english_applied = true;
+            return;
+        }
+        if (code == 4) {
+            s->zr_ui_english_applied = true;
+            return;
+        }
+    }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (now < 30000000000LL) {
+        timer_mod(s->zr_ui_english_timer, now + 5000000LL);
+    }
+}
+
+static bool get_zr_ui_english_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_ui_english_model;
+}
+
+static void set_zr_ui_english_model(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!object_dynamic_cast(obj, MACHINE_TYPE_NAME("nikon-zr-lab")) ||
+        s->image_ram.ram || s->image_ram.rom_device) {
+        error_setg(errp, "zr-ui-english-model requires ZR at machine creation");
+        return;
+    }
+    s->zr_ui_english_model = value;
+}
+
+/* ZR native bring-up: permanent c3 Power off delay defaults (replaces the
+ * menu-clicking "no-standby" boot recipe in zrui).
+ *   0x44324c64 (ROM) / 0xa040997b4 (RAM): Playback      3 (10 s)  -> 8 (10 min)
+ *   0x44324c68 (ROM) / 0xa040997b8 (RAM): Menus         6 (1 min) -> 8 (10 min)
+ *   0x44324c70 (ROM) / 0xa040997c0 (RAM): Standby timer 6 (1 min) -> 12 (No limit)
+ * Patches the in-RAM copy of the factory defaults table at boot (no file on
+ * disk modified), and during the first 20 s of virtual boot time also enforces
+ * the RAM cache in case a persisted NOR log (saved via standby-1m) restored
+ * 1 min. Stops after 20 s so later POST /api/settings/save (standby-1m) works. */
+static void zr_no_standby_tick(void *opaque)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(opaque);
+    if (!s->zr_no_standby_model) {
+        return;
+    }
+    if (!s->zr_no_standby_rom_patched) {
+        uint8_t *img = memory_region_get_ram_ptr(&s->image_ram);
+        if (img) {
+            uint8_t *base = img + (0x44324c64u - 0x40000000u);
+            if (ldl_le_p(base + 0x0) == 3 &&
+                ldl_le_p(base + 0x4) == 6 &&
+                ldl_le_p(base + 0xc) == 6) {
+                stl_le_p(base + 0x0, 8);   /* Playback: 10 min */
+                stl_le_p(base + 0x4, 8);   /* Menus: 10 min */
+                stl_le_p(base + 0xc, 12);  /* Standby timer: No limit */
+                memory_region_set_dirty(&s->image_ram, 0x04324c64u, 16);
+                s->zr_no_standby_rom_patched = true;
+            }
+        }
+    }
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t vals[4] = {0};
+    if (address_space_read(&address_space_memory, 0xa040997b4ULL,
+                           MEMTXATTRS_UNSPECIFIED, vals, sizeof(vals)) == MEMTX_OK) {
+        uint32_t pb = le32_to_cpu(vals[0]);
+        uint32_t mn = le32_to_cpu(vals[1]);
+        uint32_t st = le32_to_cpu(vals[3]);
+        if (pb != 0 && mn != 0 && st != 0 && s->zr_no_standby_deadline_ns == 0) {
+            /* Allow +2 s of virtual time after cache init for NOR restore, then stop
+             * permanently so later POST /api/settings/save (standby-1m) is unaffected. */
+            s->zr_no_standby_deadline_ns = now + 2000000000LL;
+        }
+        if (pb != 0 && pb != 8) {
+            uint32_t v = cpu_to_le32(8);
+            address_space_write(&address_space_memory, 0xa040997b4ULL,
+                                MEMTXATTRS_UNSPECIFIED, &v, 4);
+        }
+        if (mn != 0 && mn != 8) {
+            uint32_t v = cpu_to_le32(8);
+            address_space_write(&address_space_memory, 0xa040997b8ULL,
+                                MEMTXATTRS_UNSPECIFIED, &v, 4);
+        }
+        if (st != 0 && st != 12) {
+            uint32_t v = cpu_to_le32(12);
+            address_space_write(&address_space_memory, 0xa040997c0ULL,
+                                MEMTXATTRS_UNSPECIFIED, &v, 4);
+        }
+    }
+    int64_t limit = s->zr_no_standby_deadline_ns ? s->zr_no_standby_deadline_ns
+                                                 : 10000000000LL;
+    if (now < limit) {
+        timer_mod(s->zr_no_standby_timer, now + 5000000LL);
+    }
+}
+
+static bool get_zr_no_standby_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_no_standby_model;
+}
+
+static void set_zr_no_standby_model(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!object_dynamic_cast(obj, MACHINE_TYPE_NAME("nikon-zr-lab")) ||
+        s->image_ram.ram || s->image_ram.rom_device) {
+        error_setg(errp, "zr-no-standby-model requires ZR at machine creation");
+        return;
+    }
+    s->zr_no_standby_model = value;
+}
+
+/* =========================================================================
+ * ZR synthetic Z-mount lens peer (ported from z63-qemu nikon-z63-lens.h).
+ * Serial instance 3 (4-word PIO header + DMA data phase), ready on GPIO
+ * port 3 bit 10 / EXT_INT_10 (GIC INTID 65), request on port 4 bit 11
+ * (0x0d151210). Answers with declared synthetic Z-lens replies ("10-1000mm f/1").
+ * ========================================================================= */
+typedef struct ZRLensReply {
+    uint16_t code;
+    uint8_t len;
+    uint8_t bytes[32];
+} ZRLensReply;
+
+static const ZRLensReply zr_lens_replies[] = {
+    { 0x001f, 2, { 0x00, 0x00 } },
+    { 0x0010, 9, { 0, 0, 0, 0, 0, 0, 0, 0, 0x80 } },
+    { 0x0015, 3, { 0x40, 0x00, 0x00 } },
+    { 0x0074, 6, { 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 } },
+    { 0x0076, 10, { 0x00, 0x00, 0x00, 0x40, 0, 0, 0, 0, 0, 0 } },
+    { 0x2870, 26, { [4 + 0x10] = 80, [4 + 0x14] = 24, [4 + 0x15] = 183 } },
+};
+
+static void zr_lens_lookup(NikonZ9State *s, uint16_t code,
+                           const uint8_t **bytes, unsigned *len)
+{
+    *bytes = NULL;
+    *len = 0;
+    for (unsigned i = 0; i < s->zr_lens_ovr_n; i++) {
+        if (s->zr_lens_ovr_code[i] == code) {
+            *bytes = s->zr_lens_ovr_bytes[i];
+            *len = s->zr_lens_ovr_len[i];
+            return;
+        }
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(zr_lens_replies); i++) {
+        if (zr_lens_replies[i].code == code) {
+            *bytes = zr_lens_replies[i].bytes;
+            *len = zr_lens_replies[i].len;
+            return;
+        }
+    }
+}
+
+static void zr_lens_note(NikonZ9State *s, uint16_t code, unsigned bytes)
+{
+    for (unsigned i = 0; i < s->zr_lens_seen_n; i++) {
+        if (s->zr_lens_seen_code[i] == code) {
+            s->zr_lens_seen_cnt[i]++;
+            s->zr_lens_seen_bytes[i] = bytes;
+            return;
+        }
+    }
+    if (s->zr_lens_seen_n < ARRAY_SIZE(s->zr_lens_seen_code)) {
+        unsigned i = s->zr_lens_seen_n++;
+        s->zr_lens_seen_code[i] = code;
+        s->zr_lens_seen_cnt[i] = 1;
+        s->zr_lens_seen_bytes[i] = bytes;
+    }
+}
+
+static void zr_lens_irq_update(NikonZ9State *s)
+{
+    if (s->zr_lens_model && s->zr_lens_rdy_irq) {
+        qemu_set_irq(s->zr_lens_rdy_irq,
+                     !!(s->gpio_irq_config[1][2] & ~s->gpio_irq_config[1][0] & 0x2));
+    }
+}
+
+static void zr_lens_set_rdy(NikonZ9State *s, bool high)
+{
+    bool was_high = s->zr_lens_rdy;
+    s->zr_lens_rdy = high;
+    s->syscon[0x100c / 4] = (s->syscon[0x100c / 4] & ~0x400u) |
+                            (high ? 0x400u : 0u);
+    if (was_high && !high) {
+        s->gpio_irq_config[1][2] |= 0x2;
+        zr_lens_irq_update(s);
+    }
+}
+
+static void zr_lens_pulse(NikonZ9State *s, int64_t ns)
+{
+    zr_lens_set_rdy(s, true);
+    if (s->zr_lens_rdy_timer) {
+        timer_mod(s->zr_lens_rdy_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
+    }
+}
+
+static void zr_lens_rdy_tick(void *opaque)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(opaque);
+    if (s->zr_lens_model && s->zr_lens_attached) {
+        s->zr_lens_awake = true;
+        zr_lens_set_rdy(s, false);
+    }
+}
+
+static bool zr_lens_gpio_write(NikonZ9State *s, hwaddr addr, uint64_t value, unsigned size)
+{
+    if (!s->zr_lens_model || addr != 0x0d151210 || size != 4) {
+        return false;
+    }
+    uint32_t mask = (uint32_t)(value >> 16);
+    uint32_t data = (uint32_t)(value & 0xffffu);
+    s->syscon[0x1210 / 4] = (s->syscon[0x1210 / 4] & ~mask) | (data & mask);
+    if (mask & (1u << 11)) {
+        bool req = !!(data & (1u << 11));
+        if (req != s->zr_lens_req) {
+            s->zr_lens_req = req;
+            if (req && s->zr_lens_attached) {
+                zr_lens_pulse(s, 500000LL); /* 500us wake */
+            }
+        }
+    }
+    return true;
+}
+
+static void zr_lens_poll_tick(void *opaque)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(opaque);
+    if (!s->zr_lens_model) {
+        return;
+    }
+    bool did = false;
+    if (s->zr_lens_attached && s->zr_lens_awake) {
+        /* 1. 4-word PIO header on serial channel 3 */
+        Z9SerialPIO *p = &s->serial_pio[3];
+        if (p->active && p->tx_queued && p->rx_queued < 64) {
+            did = true;
+            unsigned count = MIN(p->tx_queued, 64 - p->rx_queued);
+            for (unsigned n = 0; n < count; n++) {
+                uint16_t w = p->tx[p->tx_head];
+                p->tx_head = (p->tx_head + 1) % ARRAY_SIZE(p->tx);
+                p->tx_queued--;
+                p->rx[(p->rx_head + p->rx_queued) % ARRAY_SIZE(p->rx)] = 0;
+                p->rx_queued++;
+                p->clocked++;
+                if (s->zr_lens_hdr_at == 0) {
+                    s->zr_lens_swap = ((w & 0xff) != 0x55) && ((w >> 8) == 0x55);
+                }
+                if (s->zr_lens_hdr_at + 1 < 8) {
+                    s->zr_lens_hdr[s->zr_lens_hdr_at++] = s->zr_lens_swap ? (w >> 8) : (w & 0xff);
+                    s->zr_lens_hdr[s->zr_lens_hdr_at++] = s->zr_lens_swap ? (w & 0xff) : (w >> 8);
+                }
+                if (s->zr_lens_hdr_at == 8) {
+                    uint8_t sum = 0;
+                    for (unsigned k = 0; k < 8; k++) { sum += s->zr_lens_hdr[k]; }
+                    if (s->zr_lens_hdr[0] == 0x55 && sum == 0) {
+                        s->zr_lens_cmd = s->zr_lens_hdr[3] | ((uint16_t)s->zr_lens_hdr[4] << 8);
+                        if (getenv("ZR_LENS_VERBOSE")) {
+                            fprintf(stderr, "ZR_LENS hdr cmd=0x%04x seq=%u cls=%u\n",
+                                    s->zr_lens_cmd, s->zr_lens_hdr[1], s->zr_lens_hdr[2]);
+                        }
+                        zr_lens_pulse(s, 100000LL); /* 100us prep */
+                    }
+                    s->zr_lens_hdr_at = 0;
+                }
+            }
+            serial_pio_update(s, 3);
+        }
+        /* 2. DMA data phase on serial channel 3 */
+        Z9SerialTransfer *t = &s->serial_transfer[3];
+        if ((s->serial_config[3][7] & 1) && (s->serial_config[3][1] & 0x400) &&
+            !t->linked) {
+            serial_enable(s, 3);
+        }
+        if ((s->serial_config[3][7] & 1) && t->linked && t->queued &&
+            t->received < t->units) {
+            did = true;
+            unsigned total_bytes = MIN(t->units * 2, 8192u);
+            g_autofree uint8_t *reply = g_malloc0(total_bytes);
+            if (total_bytes >= 2) {
+                reply[0] = 0x55;
+                bool handled = false;
+                /* Runtime zr-lens-replies overrides take precedence */
+                for (unsigned i = 0; i < s->zr_lens_ovr_n; i++) {
+                    if (s->zr_lens_ovr_code[i] == s->zr_lens_cmd) {
+                        memcpy(reply + 1, s->zr_lens_ovr_bytes[i],
+                               MIN((unsigned)s->zr_lens_ovr_len[i], total_bytes - 2));
+                        handled = true;
+                        break;
+                    }
+                }
+                if (!handled && s->zr_lens_af) {
+                    zr_lens_af_advance(&s->zr_lens_af_state, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                    handled = zr_lens_af_build_reply(&s->zr_lens_af_state,
+                                                     s->zr_lens_cmd, reply, total_bytes);
+                    if (handled) {
+                        zr_lens_af_apply_overlay(&s->zr_lens_af_state, s->zr_lens_cmd,
+                                                 reply, total_bytes);
+                    }
+                }
+                if (!handled) {
+                    const uint8_t *rb = NULL;
+                    unsigned rlen = 0;
+                    zr_lens_lookup(s, s->zr_lens_cmd, &rb, &rlen);
+                    if (rb) {
+                        memcpy(reply + 1, rb, MIN(rlen, total_bytes - 2));
+                    }
+                }
+                zr_lens_note(s, s->zr_lens_cmd, total_bytes);
+                uint8_t sum = 0;
+                for (unsigned i = 0; i < total_bytes - 1; i++) { sum += reply[i]; }
+                reply[total_bytes - 1] = (uint8_t)(-sum);
+            }
+            bool rx_fixed = (s->peripheral24[t->rxch][1] & 0x01000000u) != 0;
+            while (t->queued && t->received < t->units) {
+                unsigned pos = 2 * t->received;
+                uint16_t txw = t->tx_fifo[t->head];
+                if (pos + 1 < sizeof(s->zr_lens_tx_buf)) {
+                    s->zr_lens_tx_buf[pos] = s->zr_lens_swap ? (txw >> 8) : (txw & 0xff);
+                    s->zr_lens_tx_buf[pos + 1] = s->zr_lens_swap ? (txw & 0xff) : (txw >> 8);
+                }
+                uint8_t lo = (pos < total_bytes) ? reply[pos] : 0;
+                uint8_t hi = (pos + 1 < total_bytes) ? reply[pos + 1] : 0;
+                uint8_t outw[2] = { s->zr_lens_swap ? hi : lo, s->zr_lens_swap ? lo : hi };
+                hwaddr dst_addr = rx_fixed ? t->dst : (t->dst + pos);
+                if (address_space_write(&address_space_memory, dst_addr,
+                                        MEMTXATTRS_UNSPECIFIED, outw, 2) != MEMTX_OK) {
+                    break;
+                }
+                t->head = (t->head + 1) % ARRAY_SIZE(t->tx_fifo);
+                t->queued--;
+                t->received++;
+                pdma_progress(s, t->rxch, t->units - t->received);
+                if (!serial_refill(s, 3)) {
+                    break;
+                }
+            }
+            if (t->received >= t->units) {
+                t->linked = false;
+                s->zr_lens_frames++;
+                if (s->zr_lens_af) {
+                    zr_lens_af_on_tx(&s->zr_lens_af_state, s->zr_lens_cmd,
+                                     s->zr_lens_tx_buf,
+                                     MIN(total_bytes, (unsigned)sizeof(s->zr_lens_tx_buf)));
+                }
+                if (getenv("ZR_LENS_VERBOSE")) {
+                    fprintf(stderr, "ZR_LENS data #%" PRIu64 " cmd=0x%04x bytes=%u\n",
+                            s->zr_lens_frames, s->zr_lens_cmd, total_bytes);
+                }
+                zr_lens_pulse(s, 20000LL); /* 20us done */
+            }
+        }
+        /* 3. Z-mount AF continuous 42-byte telemetry stream on PDMA ch 1 (0x0e100120).
+         * Only produce records once the camera starts streaming via cmd 0x0016;
+         * before 0x0016, 0x4128a6e4/0x4128bfd4 verify the ring is empty (count == 0). */
+        if (s->zr_lens_af && s->zr_lens_af_state.stream_active) {
+            uint32_t *r = s->peripheral24[1];
+            if ((r[0] & 0x80000000u) && (s->peripheral_global[0] & 0x80000000u)) {
+                unsigned rem = (r[0] & 0xffffu) + 1u;
+                uint64_t base = 0;
+                if (rem <= 21000u && rem >= 21u &&
+                    pdma_ram_address(s, 1, r[6], 42000u, &base)) {
+                    unsigned off = (21000u - rem) * 2u;
+                    uint8_t rec[42];
+                    zr_lens_af_advance(&s->zr_lens_af_state, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+                    zr_lens_af_build_stream_rec(&s->zr_lens_af_state, rec);
+                    s->zr_lens_af_state.stream_rec_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                    if (address_space_write(&address_space_memory, base + off,
+                                            MEMTXATTRS_UNSPECIFIED, rec, sizeof(rec)) == MEMTX_OK) {
+                        unsigned next_rem = (rem > 21u) ? (rem - 21u) : (21000u - 21u);
+                        r[0] = (r[0] & ~0xffffu) | ((next_rem - 1u) & 0xffffu);
+                    }
+                }
+            }
+        }
+    }
+    timer_mod(s->zr_lens_poll_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (did ? 100000LL : 2000000LL));
+}
+
+static bool get_zr_lens_af(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_lens_af;
+}
+
+static void set_zr_lens_af(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    s->zr_lens_af = value;
+    if (value) {
+        zr_lens_af_reset(&s->zr_lens_af_state);
+    }
+}
+
+/* lens-focus: zr-lens-af-overlay "CODE@OFF:HEX[+...]" (byte OFF of the full reply,
+ * 0x55 = byte 0), applied after the AF model reply; "" clears. */
+static char *get_zr_lens_af_overlay(Object *obj, Error **errp)
+{
+    ZRLensAFState *af = &NIKON_Z9_LAB(obj)->zr_lens_af_state;
+    GString *g = g_string_new("");
+    for (unsigned i = 0; i < af->ovl_n; i++) {
+        g_string_append_printf(g, "%s0x%04x@%u:", i ? "+" : "", af->ovl_code[i], af->ovl_off[i]);
+        for (unsigned k = 0; k < af->ovl_len[i]; k++) {
+            g_string_append_printf(g, "%02x", af->ovl_bytes[i][k]);
+        }
+    }
+    return g_string_free(g, FALSE);
+}
+
+static void set_zr_lens_af_overlay(Object *obj, const char *value, Error **errp)
+{
+    ZRLensAFState *af = &NIKON_Z9_LAB(obj)->zr_lens_af_state;
+    unsigned n = 0;
+    g_auto(GStrv) parts = g_strsplit_set(value ? value : "", "+;", -1);
+    for (char **pp = parts; *pp; pp++) {
+        char *e = g_strstrip(*pp);
+        if (!*e) {
+            continue;
+        }
+        char *colon = strchr(e, ':');
+        char *at = strchr(e, '@');
+        if (!colon || !at || at > colon || n >= 16) {
+            error_setg(errp, "zr-lens-af-overlay: bad item '%s'", e);
+            return;
+        }
+        *colon = 0;
+        *at = 0;
+        const char *hex = colon + 1;
+        size_t hl = strlen(hex);
+        if ((hl & 1) || hl / 2 > 64) {
+            error_setg(errp, "zr-lens-af-overlay: bad hex");
+            return;
+        }
+        af->ovl_code[n] = strtoul(e, NULL, 16);
+        af->ovl_off[n] = strtoul(at + 1, NULL, 0);
+        af->ovl_len[n] = hl / 2;
+        for (size_t k = 0; k < hl / 2; k++) {
+            char b[3] = { hex[2 * k], hex[2 * k + 1], 0 };
+            af->ovl_bytes[n][k] = strtoul(b, NULL, 16);
+        }
+        n++;
+    }
+    af->ovl_n = n;
+}
+
+/* lens-focus: zr-lens-focus (0 = closest .. 1000 = infinity, rw),
+ * zr-lens-focus-ring (write: ring clicks, + = towards infinity),
+ * zr-lens-focus-state (JSON). Only meaningful with zr-lens-af=on. */
+static void get_zr_lens_focus(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    int64_t val = zr_lens_af_focus_permille(&NIKON_Z9_LAB(obj)->zr_lens_af_state);
+    visit_type_int(v, name, &val, errp);
+}
+
+static void set_zr_lens_focus(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    ZRLensAFState *af = &NIKON_Z9_LAB(obj)->zr_lens_af_state;
+    int64_t val;
+    if (!visit_type_int(v, name, &val, errp)) {
+        return;
+    }
+    val = MAX(0, MIN(val, 1000));
+    zr_lens_af_set_pos(af, af->focus_min +
+                       (int32_t)(((int64_t)(af->focus_max - af->focus_min) * val + 500) / 1000));
+}
+
+static void get_zr_lens_focus_ring(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    int64_t val = NIKON_Z9_LAB(obj)->zr_lens_af_state.ring_total;
+    visit_type_int(v, name, &val, errp);
+}
+
+static void set_zr_lens_focus_ring(Object *obj, Visitor *v, const char *name,
+                                   void *opaque, Error **errp)
+{
+    int64_t val;
+    if (!visit_type_int(v, name, &val, errp)) {
+        return;
+    }
+    zr_lens_af_ring(&NIKON_Z9_LAB(obj)->zr_lens_af_state, (int)MAX(-1000, MIN(val, 1000)));
+}
+
+static bool get_zr_lens_mf_switch(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_lens_af_state.mf_switch;
+}
+
+static void set_zr_lens_mf_switch(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z9_LAB(obj)->zr_lens_af_state.mf_switch = value;
+}
+
+static char *get_zr_lens_focus_state(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    ZRLensAFState *af = &s->zr_lens_af_state;
+    uint16_t step = zr_lens_af_focus_step(af);
+    int ind = af->focus_steps > 1 ? 100 - 100 * MIN(step, af->focus_steps - 1) / (af->focus_steps - 1) : 100;
+    return g_strdup_printf("{\"af_model\":%s,\"permille\":%d,\"pos\":%d,\"min\":%d,\"max\":%d,"
+                           "\"target\":%d,\"moving\":%s,\"step\":%u,\"steps\":%u,\"indicator\":%d,"
+                           "\"ring_total\":%" PRId64 ",\"ring_events\":%u,\"drive_cmds\":%u,"
+                           "\"drive_rel_cmds\":%u,\"stream_recs\":%u,\"mf_switch\":%s}",
+                           s->zr_lens_af ? "true" : "false", zr_lens_af_focus_permille(af),
+                           af->focus_pos, af->focus_min, af->focus_max, af->focus_target,
+                           af->focus_moving ? "true" : "false", step, af->focus_steps, ind,
+                           af->ring_total, af->ring_events, af->drive_cmds,
+                           af->drive_rel_cmds, af->stream_recs, af->mf_switch ? "true" : "false");
+}
+
+static bool get_zr_lens_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_lens_model;
+}
+
+static void set_zr_lens_model(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!object_dynamic_cast(obj, MACHINE_TYPE_NAME("nikon-zr-lab")) ||
+        s->image_ram.ram || s->image_ram.rom_device) {
+        error_setg(errp, "zr-lens-model requires ZR at machine creation");
+        return;
+    }
+    s->zr_lens_model = value;
+}
+
+static bool get_zr_lens_attached(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_lens_attached;
+}
+
+static void set_zr_lens_attached(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    bool changed = (s->zr_lens_attached != value);
+    s->zr_lens_attached = value;
+    if (!value) {
+        s->zr_lens_awake = false;
+        s->zr_lens_hdr_at = 0;
+        if (s->zr_lens_rdy_timer) { timer_del(s->zr_lens_rdy_timer); }
+        if (s->zr_lens_model) { zr_lens_set_rdy(s, true); }
+    }
+    /* Runtime hot-plug notification via MCU family=13 0x91 */
+    if (changed && s->zr_lens_model && s->zr_mcu_peer_model && s->zr_mcu_boot_seeded) {
+        uint8_t lens[16] = { 0 };
+        lens[0] = 0x91;
+        lens[12] = value ? 1 : 0;
+        zr_mcu_enqueue_rx(s, 13, lens, sizeof(lens));
+        if (s->zr_mcu_timer) {
+            timer_mod(s->zr_mcu_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 100000);
+        }
+    }
+}
+
+static char *get_zr_lens_state(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    GString *seen = g_string_new("");
+    for (unsigned i = 0; i < s->zr_lens_seen_n; i++) {
+        g_string_append_printf(seen, "%s\"0x%04x\":[%u,%u]", i ? "," : "",
+                               s->zr_lens_seen_code[i], s->zr_lens_seen_cnt[i],
+                               s->zr_lens_seen_bytes[i]);
+    }
+    char *out = g_strdup_printf(
+        "{\"enabled\":%s,\"attached\":%s,\"awake\":%s,\"frames\":%" PRIu64
+        ",\"last_cmd\":%u,\"overrides\":%u,\"seen\":{%s}}",
+        s->zr_lens_model ? "true" : "false",
+        s->zr_lens_attached ? "true" : "false",
+        s->zr_lens_awake ? "true" : "false",
+        s->zr_lens_frames, s->zr_lens_cmd, s->zr_lens_ovr_n, seen->str);
+    g_string_free(seen, TRUE);
+    return out;
+}
+
+/*
+ * zr-lens-replies (A1): runtime override of the synthetic lens data replies.
+ * Syntax: "CODE:HEX[+CODE[@OFF]:HEX...]", e.g. "0x4070:00000000aa" or
+ * "0x2870@4:01" (overlay at byte OFF on top of the current reply). "" clears.
+ * Default (property never set) = unchanged built-in table.
+ */
+static char *get_zr_lens_replies(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    GString *g = g_string_new("");
+    for (unsigned i = 0; i < s->zr_lens_ovr_n; i++) {
+        g_string_append_printf(g, "%s0x%04x:", i ? "+" : "", s->zr_lens_ovr_code[i]);
+        for (unsigned k = 0; k < s->zr_lens_ovr_len[i]; k++) {
+            g_string_append_printf(g, "%02x", s->zr_lens_ovr_bytes[i][k]);
+        }
+    }
+    return g_string_free(g, FALSE);
+}
+
+static void set_zr_lens_replies(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    unsigned n = 0;
+    uint16_t code[16];
+    uint8_t len[16];
+    uint8_t bytes[16][64];
+    g_auto(GStrv) parts = g_strsplit_set(value ? value : "", "+;", -1);
+    for (char **pp = parts; *pp; pp++) {
+        char *e = g_strstrip(*pp);
+        if (!*e) {
+            continue;
+        }
+        char *colon = strchr(e, ':');
+        if (!colon || n >= 16) {
+            error_setg(errp, "zr-lens-replies: bad item '%s'", e);
+            return;
+        }
+        *colon = 0;
+        char *at = strchr(e, '@');
+        unsigned off = 0;
+        bool overlay = false;
+        if (at) {
+            *at = 0;
+            off = strtoul(at + 1, NULL, 0);
+            overlay = true;
+        }
+        unsigned c = strtoul(e, NULL, 16);
+        const char *hex = colon + 1;
+        size_t hl = strlen(hex);
+        if ((hl & 1) || off + hl / 2 > 64) {
+            error_setg(errp, "zr-lens-replies: bad hex for 0x%04x", c);
+            return;
+        }
+        code[n] = c;
+        memset(bytes[n], 0, 64);
+        len[n] = 0;
+        if (overlay) {
+            /* start from an earlier item in this string, else current reply */
+            bool found = false;
+            for (unsigned j = 0; j < n; j++) {
+                if (code[j] == c) {
+                    memcpy(bytes[n], bytes[j], 64);
+                    len[n] = len[j];
+                    found = true;
+                }
+            }
+            if (!found) {
+                const uint8_t *rb;
+                unsigned rl;
+                zr_lens_lookup(s, c, &rb, &rl);
+                if (rb) {
+                    memcpy(bytes[n], rb, MIN(rl, 64u));
+                    len[n] = MIN(rl, 64u);
+                }
+            }
+        }
+        for (size_t k = 0; k < hl / 2; k++) {
+            char b[3] = { hex[2 * k], hex[2 * k + 1], 0 };
+            bytes[n][off + k] = strtoul(b, NULL, 16);
+        }
+        len[n] = MAX(len[n], off + hl / 2);
+        /* later item for the same code replaces the earlier one */
+        for (unsigned j = 0; j < n; j++) {
+            if (code[j] == c) {
+                memcpy(bytes[j], bytes[n], 64);
+                len[j] = len[n];
+                n--;
+                break;
+            }
+        }
+        n++;
+    }
+    s->zr_lens_ovr_n = n;
+    memcpy(s->zr_lens_ovr_code, code, sizeof(code));
+    memcpy(s->zr_lens_ovr_len, len, sizeof(len));
+    memcpy(s->zr_lens_ovr_bytes, bytes, sizeof(bytes));
+}
+
+/* =========================================================================
+ * ZR synthetic rear touch panel (native driver C2.00 0x40ecb6d0..0x40ecbec4).
+ * I2C bank 0 slave 0x48 (reg 0x30 -> 13-byte BE16 2-finger packet),
+ * EXT_INT_14 (GPIO port 3 bit 14, GIC INTID 69 / bank 1 bit 5),
+ * power GPIO resource 0x84 (port 9 bit 7 = 0x80 on 0x0d151224 / 0x0d151024).
+ * ========================================================================= */
+static bool zr_touch_scanning(NikonZ9State *s)
+{
+    return s->zr_touch_powered && s->zr_touch_booted;
+}
+
+static void zr_touch_irq_update(NikonZ9State *s)
+{
+    if (s->zr_touch_model && s->zr_touch_irq) {
+        qemu_set_irq(s->zr_touch_irq,
+                     !!(s->gpio_irq_config[1][2] & ~s->gpio_irq_config[1][0] & 0x20u));
+    }
+}
+
+static void zr_touch_set_int(NikonZ9State *s, bool low)
+{
+    bool was_low = s->zr_touch_int_low;
+    s->zr_touch_int_low = low;
+    s->syscon[0x100c / 4] = (s->syscon[0x100c / 4] & ~0x4000u) |
+                            (low ? 0u : 0x4000u);
+    if (!was_low && low) {
+        s->gpio_irq_config[1][2] |= 0x20u;
+        zr_touch_irq_update(s);
+    }
+}
+
+static void zr_touch_report(NikonZ9State *s)
+{
+    s->zr_touch_report_n = s->zr_touch_fingers;
+    for (unsigned i = 0; i < s->zr_touch_fingers; i++) {
+        s->zr_touch_rx_x[i] = s->zr_touch_x[i];
+        s->zr_touch_rx_y[i] = s->zr_touch_y[i];
+    }
+    s->zr_touch_records_left = s->zr_touch_report_n;
+    if (!s->zr_touch_fingers) {
+        s->zr_touch_release_pending = false;
+    }
+    s->zr_touch_reports++;
+    if (s->zr_touch_int_low) {
+        zr_touch_set_int(s, false);
+    }
+    zr_touch_set_int(s, true);
+}
+
+static void zr_touch_tick(void *opaque)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(opaque);
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!s->zr_touch_model || !s->zr_touch_powered) {
+        return;
+    }
+    if (s->zr_touch_boot_pending) {
+        s->zr_touch_boot_edges++;
+        if (s->zr_touch_int_low) {
+            zr_touch_set_int(s, false);
+        }
+        zr_touch_set_int(s, true);
+        timer_mod(s->zr_touch_timer, now + 100000000LL); /* 100ms retry */
+        return;
+    }
+    if (!zr_touch_scanning(s)) {
+        return;
+    }
+    if (s->zr_touch_fingers || s->zr_touch_release_pending) {
+        zr_touch_report(s);
+    }
+    if (s->zr_touch_fingers) {
+        timer_mod(s->zr_touch_timer, now + 16000000LL); /* 16ms frame */
+    }
+}
+
+static void zr_touch_power(NikonZ9State *s, bool on)
+{
+    if (on == s->zr_touch_powered) {
+        return;
+    }
+    s->zr_touch_powered = on;
+    s->zr_touch_booted = false;
+    s->zr_touch_boot_pending = on;
+    s->zr_touch_records_left = 0;
+    s->zr_touch_report_n = 0;
+    /* Keep GPIO port 9 bit 7 (0x80) reflecting power state for gpio_read(0x84) */
+    s->syscon[0x1024 / 4] = (s->syscon[0x1024 / 4] & ~0x80u) | (on ? 0x80u : 0u);
+    zr_touch_set_int(s, false);
+    if (s->zr_touch_timer) {
+        if (on) {
+            timer_mod(s->zr_touch_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 10000000LL);
+        } else {
+            timer_del(s->zr_touch_timer);
+        }
+    }
+    fprintf(stderr, "ZR_TOUCH panel power %s\n", on ? "on" : "off");
+}
+
+static bool zr_touch_gpio_write(NikonZ9State *s, hwaddr addr, uint64_t value, unsigned size)
+{
+    if (!s->zr_touch_model || size != 4) {
+        return false;
+    }
+    if (addr == 0x0d151224) {
+        uint32_t mask = (uint32_t)(value >> 16);
+        uint32_t data = (uint32_t)(value & 0xffffu);
+        s->syscon[0x1224 / 4] = (s->syscon[0x1224 / 4] & ~mask) | (data & mask);
+        s->syscon[0x1024 / 4] = (s->syscon[0x1024 / 4] & ~mask) | (data & mask);
+        if (mask & 0x0080u) {
+            zr_touch_power(s, !!(data & 0x0080u));
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool zr_touch_transfer(NikonZ9State *s, unsigned ch)
+{
+    uint32_t *r = s->i2c[ch];
+    if ((r[0] & 0x21) == 0x20 && !s->i2c_tx_count[ch]) {
+        s->i2c_monitor[ch] = true;
+        r[4] |= 0x10;
+        return true;
+    }
+    if (r[0] & 1) {
+        unsigned n = r[5];
+        if (!n || n > 16 || s->i2c_rx_count[ch]) {
+            return false;
+        }
+        memset(s->i2c_rx[ch], 0, n);
+        if (s->zr_touch_pointer == 0x30) {
+            /* 13-byte ZR touch report: BE16 (x1,y1), BE16 (x2,y2), ..., rx[12]=status */
+            if (n >= 1) { s->i2c_rx[ch][0] = 0xff; }
+            if (n >= 5) { s->i2c_rx[ch][4] = 0xff; }
+            if (s->zr_touch_report_n >= 1 && n >= 4) {
+                s->i2c_rx[ch][0] = s->zr_touch_rx_x[0] >> 8;
+                s->i2c_rx[ch][1] = s->zr_touch_rx_x[0] & 0xff;
+                s->i2c_rx[ch][2] = s->zr_touch_rx_y[0] >> 8;
+                s->i2c_rx[ch][3] = s->zr_touch_rx_y[0] & 0xff;
+            }
+            if (s->zr_touch_report_n >= 2 && n >= 8) {
+                s->i2c_rx[ch][4] = s->zr_touch_rx_x[1] >> 8;
+                s->i2c_rx[ch][5] = s->zr_touch_rx_x[1] & 0xff;
+                s->i2c_rx[ch][6] = s->zr_touch_rx_y[1] >> 8;
+                s->i2c_rx[ch][7] = s->zr_touch_rx_y[1] & 0xff;
+            }
+            if (n >= 13) {
+                s->i2c_rx[ch][12] = (s->zr_touch_report_n > 0) ? 1 : 0;
+            }
+            s->zr_touch_report_n = 0;
+            s->zr_touch_records_left = 0;
+            zr_touch_set_int(s, false);
+        } else {
+            for (unsigned i = 0; i < n; i++) {
+                unsigned reg = (s->zr_touch_pointer + i) & 0xff;
+                s->i2c_rx[ch][i] = s->zr_touch_regs[reg];
+            }
+        }
+        s->i2c_rx_count[ch] = n;
+        s->i2c_rx_head[ch] = 0;
+        r[5] = 0;
+    } else {
+        unsigned n = s->i2c_tx_count[ch];
+        if (!n) {
+            return false;
+        }
+        s->zr_touch_pointer = s->i2c_tx[ch][0];
+        for (unsigned i = 1; i < n; i++) {
+            s->zr_touch_regs[s->zr_touch_pointer++] = s->i2c_tx[ch][i];
+        }
+        s->i2c_tx_count[ch] = 0;
+        if (s->zr_touch_boot_pending && n > 1) {
+            s->zr_touch_boot_pending = false;
+            s->zr_touch_booted = true;
+            if (s->zr_touch_timer) {
+                timer_del(s->zr_touch_timer);
+            }
+            zr_touch_set_int(s, false);
+            fprintf(stderr, "ZR_TOUCH config written (n=%u); controller ready & scanning\n", n);
+        }
+    }
+    r[4] |= 1;
+    return true;
+}
+
+static bool get_zr_touch_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_touch_model;
+}
+
+static void set_zr_touch_model(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!object_dynamic_cast(obj, MACHINE_TYPE_NAME("nikon-zr-lab")) ||
+        s->image_ram.ram || s->image_ram.rom_device) {
+        error_setg(errp, "zr-touch-model requires ZR at machine creation");
+        return;
+    }
+    s->zr_touch_model = value;
+}
+
+static char *get_zr_touch(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    return g_strdup(s->zr_touch_points ? s->zr_touch_points : "");
+}
+
+static void set_zr_touch(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!s->zr_touch_model || !s->zr_touch_timer) {
+        error_setg(errp, "zr-touch requires zr-touch-model=on at run time");
+        return;
+    }
+    unsigned n = 0;
+    uint16_t x[2] = { 0, 0 }, y[2] = { 0, 0 };
+    if (value && *value && strcmp(value, "up") != 0) {
+        g_auto(GStrv) parts = g_strsplit(value, "+", -1);
+        for (n = 0; parts[n]; n++) {
+            if (n >= 2) {
+                error_setg(errp, "zr-touch: at most 2 fingers");
+                return;
+            }
+            char *end = NULL;
+            unsigned long fx = strtoul(parts[n], &end, 0);
+            if (*end != ':') {
+                error_setg(errp, "zr-touch expects x:y, x:y+x:y, or up");
+                return;
+            }
+            unsigned long fy = strtoul(end + 1, &end, 0);
+            if (*end || fx > 1280 || fy > 800) {
+                error_setg(errp, "zr-touch coordinates out of range (0..1280, 0..800)");
+                return;
+            }
+            x[n] = (uint16_t)fx;
+            y[n] = (uint16_t)fy;
+        }
+    }
+    if (n && !zr_touch_scanning(s)) {
+        s->zr_touch_dropped++;
+        return;
+    }
+    if (!n && s->zr_touch_fingers) {
+        s->zr_touch_release_pending = true;
+    }
+    s->zr_touch_fingers = n;
+    for (unsigned i = 0; i < n; i++) {
+        s->zr_touch_x[i] = x[i];
+        s->zr_touch_y[i] = y[i];
+    }
+    g_free(s->zr_touch_points);
+    s->zr_touch_points = g_strdup(value ? value : "");
+    if (zr_touch_scanning(s) && !timer_pending(s->zr_touch_timer)) {
+        zr_touch_tick(s);
+    }
+}
+
+static bool get_zr_nonstop_unknown(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_nonstop_unknown;
+}
+
+static void set_zr_nonstop_unknown(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!object_dynamic_cast(obj, MACHINE_TYPE_NAME("nikon-zr-lab"))) {
+        error_setg(errp, "zr-nonstop-unknown requires nikon-zr-lab");
+        return;
+    }
+    s->zr_nonstop_unknown = value;
+}
+
+static char *get_zr_touch_state(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    return g_strdup_printf(
+        "{\"enabled\":%s,\"powered\":%s,\"booted\":%s,\"scanning\":%s,"
+        "\"fingers\":%u,\"reports\":%" PRIu64 ",\"boot_edges\":%" PRIu64
+        ",\"dropped\":%" PRIu64 "}",
+        s->zr_touch_model ? "true" : "false",
+        s->zr_touch_powered ? "true" : "false",
+        s->zr_touch_booted ? "true" : "false",
+        zr_touch_scanning(s) ? "true" : "false",
+        s->zr_touch_fingers, s->zr_touch_reports,
+        s->zr_touch_boot_edges, s->zr_touch_dropped);
 }
 
 static bool zr_primary_bank1_read(NikonZ9State *s, hwaddr addr, unsigned size, uint64_t *value)
@@ -12154,6 +15552,26 @@ static char *get_primary_d980_source_notify_state(Object *obj, Error **errp)
         s->primary_d980_source_notify_model ? "true" : "false", s->primary_d980_source_notifications);
 }
 
+static bool primary_d980_zoom_live(NikonZ9State *s);
+static bool engine153_zoom_deferred(NikonZ9State *s);
+static bool primary_d980_zoom_extra_row(NikonZ9State *s, uint64_t *encoded);
+static bool primary_d980_zoom_row_written(NikonZ9State *s, uint64_t physical);
+static bool get_r3d_zoom_live_disable(Object *obj, Error **errp)
+{ return NIKON_Z9_LAB(obj)->r3d_zoom_live_disable; }
+static void set_r3d_zoom_live_disable(Object *obj, bool value, Error **errp)
+{ NIKON_Z9_LAB(obj)->r3d_zoom_live_disable = value; }
+static char *get_r3d_zoom_live_state(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    return g_strdup_printf("{\"enabled\":%s,\"active\":%s,\"streaming\":%s,\"sessions\":%" PRIu64
+        ",\"frames\":%" PRIu64 ",\"blocked\":%" PRIu64 ",\"d980_frames\":%" PRIu64
+        ",\"last_physical\":%" PRIu64 ",\"scope\":\"functional continuous 12-bit RAM rows; timing unproved\"}",
+        s->r3d_zoom_live_disable ? "false" : "true", primary_d980_zoom_live(s) ? "true" : "false",
+        s->primary_d980_zoom_streaming ? "true" : "false", s->primary_d980_zoom_sessions,
+        s->primary_d980_zoom_frames, s->primary_d980_zoom_blocked, s->primary_d980_frames,
+        s->primary_d980_last_physical);
+}
+
 static bool get_primary_d980_live_single_model(Object *obj, Error **errp)
 { return NIKON_Z9_LAB(obj)->primary_d980_live_single_model; }
 
@@ -12676,6 +16094,9 @@ static const struct { uint32_t engine, cause; unsigned group; } primary_direct_s
     {0x200, 0x2000, 1}, {0x400, 0x8000, 1}, {0x800, 0x20000, 1},
     {0x4000, 0x4000000, 1},
     {0x8000, 0x10000000, 1}, /* original ZR40eb8e24 */
+    /* ZR40eb8c00 also maps unit1 (19d) -> group0 bit31 and unit40 (194)
+     * -> group1 bit2; the R3D zoom live view stops them directly. */
+    {0x1, 0x80000000, 0}, {0x40, 0x4, 1},
 };
 
 static uint32_t primary_direct_map(uint32_t bits, unsigned group, bool inverse)
@@ -12804,6 +16225,22 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
         s->engine_150c_init[(addr & 0xffff) / 4] = value;
     } else if (addr == 0x150c000c) {
         bool forced_video = s->video_forced_stop_model && s->video_raw_transport_model && (value&0xc000);
+        /* R3D zoom-rocker live view: the RAW stream runs as live mode2
+         * (12-bit) with c[10]=3 into RAM rows, and 40e202cc stops it with
+         * a plain direct request 4056 (no +34 kick), like the still-capture
+         * 401e command. Route it there, not to the forced video reset. */
+        bool zoom_live = s->primary_d980_latched[0] == 2 && s->primary_d980_latched[10] == 3;
+        bool zoom_capture = value == 0x4056 && zoom_live;
+        if (zoom_capture) { forced_video = false; s->video_forced_stop_split++; }
+        /* P11: with the video record models on, the PHOTO still drain 401e
+         * (bit 0x4000 set) would be taken for a forced video reset and
+         * rejected; it is the direct capture drain (opt-in). */
+        if (s->zr_photo_capture_model && value == 0x401e && s->primary_capture_direct_stop_model) {
+            forced_video = false;
+        }
+        /* The same view then stops units 1/40 by plain direct request. */
+        uint32_t zoom_direct = (zoom_live && value && !(value & ~UINT64_C(0x41))) ? (uint32_t)value : 0;
+        if (zoom_direct) { forced_video = false; }
         bool held_capture = primary_capture_hold_stop(s, value);
         if (forced_video || held_capture) {
             /* Request registers accept drain intent while upstream owns
@@ -12833,13 +16270,29 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
              * does not invoke the old empty/direct completion timer. */
             return true;
         }
-        if (value & direct_engines) {
+        if (value & (direct_engines | zoom_direct)) {
             /* 40caf748 calls 40c1fb6c directly. Unlike 40c1fb78 this
              * path has no +34 kick/hold/reset. Original 40caf270 enables
              * group0 causes 20000/400000 for logical 10000/20000;
              * primary ISR 40c1f6f4 acknowledges them at +204.
              * Immediate drain is only a functional empty-pipeline model. */
-            bool capture_command = s->primary_capture_direct_stop_model && value == 0x401e;
+            bool capture_command = s->primary_capture_direct_stop_model && (value == 0x401e || zoom_capture);
+            /* P11 ZR PHOTO: the still sequence direct-stops the LV units
+             * (10/100/200/400/800) with their causes masked, never W1Cs them,
+             * then re-enables 401e and issues the capture drain. The unit 10
+             * cause from that older generation is stale, not a second stop of
+             * the new capture: treat it like an old idle stop (shared cause,
+             * kept until original W1C). Opt-in zr-photo-capture-model. */
+            if (s->zr_photo_capture_model && capture_command) {
+                uint32_t stale = s->engine150c_direct_stop_done & s->engine150c_active & value &
+                                 ~s->primary_idle_direct_done;
+                if (stale) {
+                    s->primary_idle_direct_done |= stale;
+                    s->zr_photo_stale_stops++;
+                    fprintf(stderr, "ZR_PHOTO_STALE_STOP units=%x value=%" PRIx64 " active=%x done=%x\n",
+                            stale, value, s->engine150c_active, s->engine150c_direct_stop_done);
+                }
+            }
             bool capture_drained = capture_command && !s->primary_reset_stage &&
                 (s->engine150c_active & value) == value &&
                 !(s->engine_150c_init[0x18 / 4] & value) &&
@@ -12871,7 +16324,7 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
                 (s->primary_d980_single_armed ||
                  (s->primary_d980_single_epoch == s->primary_d980_input_epoch &&
                   (s->event_pending_1508 & 1)));
-            uint32_t command_engines = direct_engines | (capture_command ? 0xe : 0);
+            uint32_t command_engines = direct_engines | zoom_direct | (capture_command ? (zoom_capture ? 0x56 : 0xe) : 0);
             uint32_t inactive = value & ~s->engine150c_active;
             bool idle_ok = s->primary_reset_idle_stop_model && s->primary_reset_count &&
                 !s->primary_reset_stage &&
@@ -12882,6 +16335,16 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
                 (inactive && !idle_ok) ||
                 (value & (s->engine150c_direct_stop_done &
                     ~((capture_drained || capture_wait) ? s->primary_idle_direct_done : 0)))) {
+                if (s->zr_photo_capture_model && capture_command) {
+                    fprintf(stderr, "ZR_PHOTO_DRAIN_REJECT value=%" PRIx64 " drained=%d wait=%d empty=%d deferred=%d"
+                            " reset=%d active=%x hold=%x epoch=%" PRIu64 "/%" PRIu64 " armed=%d frames=%" PRIu64
+                            " ch=%x done=%x idle=%x\n", value, capture_drained, capture_wait, capture_empty,
+                            s->primary_capture_deferred, s->primary_reset_stage, s->engine150c_active,
+                            s->engine_150c_init[0x18 / 4], (uint64_t)s->primary_d980_single_epoch,
+                            (uint64_t)s->primary_d980_input_epoch, s->primary_d980_single_armed,
+                            (uint64_t)s->primary_d980_frames, s->event_pending_1508,
+                            s->engine150c_direct_stop_done, s->primary_idle_direct_done);
+                }
                 goto invalid;
             }
             if (capture_wait) {
@@ -12992,12 +16455,12 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
         engine150c_stop_irq_update(s);
     } else if (addr == 0x150c0204 || addr == 0x150c0210 || addr == 0x150c021c) {
         uint32_t allowed = addr == 0x150c021c ? engine150c_stop_causes(allowed_engines) :
-                           addr == 0x150c0204 ? (primary_direct_map(direct_engines, 0, false) | (s->primary_empty_end_model ? 0x108000 : 0) |
+                           addr == 0x150c0204 ? (primary_direct_map(direct_engines | 0x41, 0, false) | (s->primary_empty_end_model ? 0x108000 : 0) |
                                                 (s->primary_capture_direct_stop_model ? 0x400 : 0) |
                                                 (s->engine150c_bit2_model ? 4 : 0) |
                                                 (s->engine150c_bit6_model ? 0x40 : 0) |
                                                 (s->video_primary_boundaries_model ? 0x18 : 0)) :
-                           (primary_direct_map(direct_engines, 1, false) | (s->statistics_model ? 0x20 : 0) |
+                           (primary_direct_map(direct_engines | 0x41, 1, false) | (s->statistics_model ? 0x20 : 0) |
                             (s->raw_pipeline_model ? 0x60000000 : 0) |
                             (s->raw_pipeline_input_pair_model ? 0x80000000 : 0) |
                              (s->primary_d980_stream_model ? 0x4000000 : 0) |
@@ -13020,6 +16483,7 @@ static bool engine150c_stop_write(NikonZ9State *s, hwaddr addr,
             if (s->raw_pipeline_input_pair_model &&
                 (s->raw_primary_pending & value & 0x80000000)) {
                 s->raw_pipeline_input_pair_acks++;
+                zr_pdaf_frame_start(s);
             }
             s->raw_primary_acks += !!(s->raw_primary_pending & value);
             s->raw_primary_pending &= ~value;
@@ -13188,9 +16652,14 @@ static uint32_t primary_masked_capture_end_restart(NikonZ9State *s, uint64_t val
      * Native649 proved that consuming its overlapping unit4 here breaks
      * the queued-start reset invariant after a real earlier exposure. */
     uint32_t done=s->engine150c_direct_stop_done & value & ~s->primary_idle_direct_done;
-    if (!s->primary_reset_queued_start_model || !value || (value&~UINT64_C(0x401e)) || !done ||
+    /* R3D zoom live view (mode2, c[10]=3) restarts the units of its 4056
+     * direct stop every frame while an unrelated unit-1 stop is pending. */
+    bool zoom = s->primary_d980_latched[0] == 2 && s->primary_d980_latched[10] == 3;
+    uint64_t units = zoom ? UINT64_C(0x405e) : UINT64_C(0x401e);
+    if ((!s->primary_reset_queued_start_model && !zoom) || !value || (value&~units) || !done ||
         s->primary_reset_stage ||
-        s->engine150c_stop_requested || s->engine150c_stop_done ||
+        (zoom ? (s->engine150c_stop_requested & value) : s->engine150c_stop_requested) ||
+        s->engine150c_stop_done ||
         s->primary_d980_single_armed || s->primary_d980_pending ||
         s->raw_primary_pending || s->raw_source_pending ||
         !s->primary_d980_single_frames ||
@@ -13240,8 +16709,26 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
         (primary_empty_end_causes(value) & s->primary_empty_end_pending) ||
         (addr == 0x150c0008 && (value & s->engine150c_active)) ||
         (s->engine150c_stop_model &&
-         (value & (s->engine150c_stop_requested | s->engine150c_stop_done |
+         /* A shadow commit (+64) of a still-active unit whose stop is only
+          * requested is latched (R3D zoom live view commits preview unit 2
+          * between its stop request and the hold/kick); a start (+8) is not. */
+         (value & ((addr == 0x150c0064 ? (s->engine150c_stop_requested & ~s->engine150c_active)
+                                       : s->engine150c_stop_requested) | s->engine150c_stop_done |
                    (s->engine150c_direct_stop_done & ~(s->primary_idle_direct_done | retired)))))) {
+        fprintf(stderr, "Z9_150C_ENABLE_REJECT addr=%" HWADDR_PRIx " value=%" PRIx64 " allowed=%x reset_stage=%u"
+                " empty_end=%x active=%x stop_req=%x stop_done=%x direct_done=%x idle_direct=%x retired=%x\n",
+                addr, value, allowed, (unsigned)s->primary_reset_stage,
+                primary_empty_end_causes(value) & s->primary_empty_end_pending, s->engine150c_active,
+                s->engine150c_stop_requested, s->engine150c_stop_done, s->engine150c_direct_stop_done,
+                s->primary_idle_direct_done, retired);
+        fprintf(stderr, "Z9_150C_ENABLE_REJECT2 qstart=%d armed=%d d980p=%x rawp=%x srcp=%x sframes=%" PRIu64
+                " epoch=%" PRIu64 "/%" PRIu64 "/%" PRIu64 " dp0=%x dp1=%x m200=%x m20c=%x latched0=%x c10=%x\n",
+                s->primary_reset_queued_start_model, s->primary_d980_single_armed, s->primary_d980_pending,
+                s->raw_primary_pending, s->raw_source_pending, (uint64_t)s->primary_d980_single_frames,
+                (uint64_t)s->primary_d980_input_epoch, (uint64_t)s->primary_d980_single_epoch,
+                (uint64_t)s->primary_empty_capture_epoch, s->engine150c_direct_stop_pending,
+                s->engine150c_direct_stop_pending1, s->engine_150c_init[0x200/4], s->engine_150c_init[0x20c/4],
+                s->primary_d980_latched[0], s->primary_d980_latched[10]);
         unknown_access(s, addr, value, size, true);
         return true;
     }
@@ -13410,6 +16897,16 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
     } else {
         if ((value & ~s->engine150c_latched) ||
             ((value & 0x4000) && !primary_d980_ready(s) && !video_raw_descriptor(s))) {
+            {
+                const uint32_t *c = s->primary_d980_latched;
+                unsigned sw = 0, sh = 0;
+                bool src = video_raw_select_source(s, &sw, &sh);
+                fprintf(stderr, "Z9_150C_START_REJECT value=%" PRIx64 " latched=%x d980_ready=%d raw_descriptor=%u"
+                        " src=%d %ux%u transport=%d pixels=%d c=%x %x %x %x %x %x %x %x %x %x %x %x %x %x\n",
+                        value, s->engine150c_latched, (int)primary_d980_ready(s), (unsigned)video_raw_descriptor(s),
+                        (int)src, sw, sh, (int)s->video_raw_transport_model, s->raw_pixels != NULL,
+                        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13]);
+            }
             unknown_access(s, addr, value, size, true);
             return true;
         }
@@ -13419,6 +16916,10 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
         }
         s->primary_reset_previous_units &= ~value;
         raw_source_handshake_start(s, value & 0x10002 & (~s->engine150c_active | retired));
+        if (value & 8) {
+            s->lv_ae_armed = true;   /* P9: video LV kicks 150d (bit3) once per frame */
+            s->lv_ae_kicks++;
+        }
         s->engine150c_active |= value;
         if (s->primary_d980_single_model && (value & 0x4000) && !video_raw_descriptor(s)) {
             bool prepared = s->primary_d980_prepared;
@@ -13450,8 +16951,17 @@ static bool engine150c_control_write(NikonZ9State *s, hwaddr addr,
                  * with no pixels or completion before actual readout. */
                 primary_d980_single_arm(s);
             }
+            else if (s->zr_photo_capture_model && value == 0x401e && !s->primary_d980_single_armed) {
+                /* P11: a second PHOTO still in the same boot starts 401e after a
+                 * reset cancelled the front preparation (prepared=0); the
+                 * original run still waits for the frame. Arm the same one-frame
+                 * input (opt-in zr-photo-capture-model). */
+                s->zr_photo_unprepared_arms++;
+                primary_d980_single_arm(s);
+            }
         }
         if ((value&0x4000) && !sensor_pool_request(s)) {
+            fprintf(stderr, "Z9_150C_START_REJECT value=%" PRIx64 " sensor_pool_request failed\n", value);
             unknown_access(s,addr,value,size,true);return true;
         }
         s->engine150c_starts++;
@@ -14955,14 +18465,18 @@ static bool engine151_capture_pixels(NikonZ9State *s, unsigned i, bool validate_
     white=(1u<<bits)-1;
     if (i != 0 || s->engine151_pending[i] || !s->primary_d980_frames ||
         (s->sensor_pool_model && !validate_only && (!sensor || !sensor->nr_bank || sensor->isp_done)) ||
-        (!validate_only && s->engine151_capture_consumed_frame == frame) ||
         /* Validation may precede the submitted producer. The queue then
          * binds the matching153 bank; actual processing still requires its
-         * new completed DMA at this exact physical source. */
+         * new completed DMA at this exact physical source (zoom live view:
+         * any ring row already written in this view, see 153). */
+        (!(primary_d980_zoom_live(s) && primary_d980_zoom_row_written(s,source)) &&
+        ((!validate_only && s->engine151_capture_consumed_frame == frame) ||
         (!sensor && source != s->primary_d980_last_physical &&
-         (!validate_only || !engine153_future_source(s,source))) ||
+         (!validate_only || !engine153_future_source(s,source))))) ||
         c[0x200 / 4] != 0x10000 || c[0x204 / 4] || c[0x60 / 4] || c[0x64 / 4] ||
-        c[0x218 / 4] != 1 || (c[0x21c / 4] != 1 && c[0x21c / 4] != 3) || c[0x220 / 4] != 19 ||
+        c[0x218 / 4] != 1 || (c[0x21c / 4] != 1 && c[0x21c / 4] != 3) ||
+        /* R3D zoom live view develops each full RAW row with mode3. */
+        (c[0x220 / 4] != 19 && !(c[0x220 / 4] == 3 && primary_d980_zoom_live(s))) ||
         !iw || !ih || !ow || !oh || ((iw | ih | ow | oh | cx | cy | stride) & 1) ||
         iw != sensor_width || ih != sensor_height ||
         pitch != sensor_pitch || pitch < (iw * bits + 7) / 8 ||
@@ -15082,7 +18596,7 @@ static bool engine151_capture_queue(NikonZ9State *s)
 {
     uint32_t *c=s->engine151_config[0];
     uint64_t source=c[0x900/4] | ((uint64_t)c[0x904/4]<<32);
-    if (!s->engine153_deferred_input_model || !s->engine153_inplace_identity_model ||
+    if (!(s->engine153_deferred_input_model || engine153_zoom_deferred(s)) || !s->engine153_inplace_identity_model ||
         s->engine151_capture_waiting ||
         (!s->sensor_pool_model && s->engine151_capture_consumed_frame!=s->primary_d980_frames) ||
         !engine151_capture_pixels(s,0,true)) { return false; }
@@ -15191,7 +18705,7 @@ static bool engine151_video_ready(NikonZ9State *s, unsigned i)
     const uint32_t *supplier = s->engine1542_config[1];
     uint32_t width = supplier[0x4c/4], height = supplier[0x50/4];
     uint32_t geometry = width | (height << 16);
-    return width && height && width <= 4096 && height <= 2160 &&
+    return width && height && width <= 8192 && height <= 4320 &&   /* 5.4K H.265: 5376x3024 */
         !((width | height) & 1) && width * 9 == height * 16 &&
         supplier[0x38/4] == ((width * 3 + 255) & ~255U) &&
         supplier[0x3c/4] == supplier[0x38/4] &&
@@ -15199,7 +18713,8 @@ static bool engine151_video_ready(NikonZ9State *s, unsigned i)
         s->engine151_video_stream_model && i == 0 && !s->engine151_pending[i] &&
         s->engine1543_active[1] && !s->engine1543_held[1] &&
         headers[2] == 0x302 && headers[4] == 0x29 &&
-        c[0x200/4] == 1 && c[0x204/4] == 1 && !c[0x208/4] && !c[0x20c/4] &&
+        /* 5.4K (5376x3024) posts 0x10001: bit16 set, low half as for UHD */
+        (c[0x200/4] & ~0x10000u) == 1 && c[0x204/4] == 1 && !c[0x208/4] && !c[0x20c/4] &&
         !c[0x210/4] && c[0x214/4] == 1 && c[0x218/4] == 1 &&
         c[0x21c/4] == 5 && c[0x220/4] == 2 &&
         c[0x400/4] == geometry && c[0x450/4] == geometry &&
@@ -15225,9 +18740,9 @@ static bool video_secondary_isp_ready(NikonZ9State *s)
     return s->video_secondary_isp_model && s->engine151_video_stream_model &&
         s->video_raw_transport_model && s->engine151_active[1] &&
         engine151_running_ready(s,1) && s->engine1543_active[1] && !s->engine1543_held[1] &&
-        width && height && width<=4096 && height<=2160 && !((width|height)&1) &&
+        width && height && width<=8192 && height<=4320 && !((width|height)&1) &&
         width*9==height*16 && pitch==((width*3+255)&~255u) && a[0x3c/4]==pitch &&
-        c[0x200/4]==1 && c[0x204/4]==1 && !c[0x214/4] && c[0x218/4]==1 &&
+        (c[0x200/4]&~0x10000u)==1 && c[0x204/4]==1 && !c[0x214/4] && c[0x218/4]==1 &&
         c[0x21c/4]==5 && c[0x220/4]==2 &&
         c[0x400/4]==(width|(height<<16)) && c[0x450/4]==c[0x400/4] &&
         c[0x430/4]==width*3 && c[0x434/4]==width*3 &&
@@ -15285,9 +18800,11 @@ static bool video_secondary_sensor_receive(NikonZ9State *s)
         return false;
     }
     unsigned width=s->primary_d980_latched[1]>>16,height=s->primary_d980_latched[2]>>16;
+    zr_scene_tick(s);
     const NikonRawPixels *input=s->raw_pixels;
     if (!s->video_secondary_sensor_pixels ||
         (s->raw_temporal_input_model && s->video_secondary_sensor_input_frame!=s->raw_temporal_input_frames) ||
+        s->video_secondary_sensor_scene_epoch!=s->zr_scene.epoch ||
         s->video_secondary_sensor_pixels->width!=width ||
         s->video_secondary_sensor_pixels->height!=height) {
         size_t bytes=(size_t)width*height*2;
@@ -15307,6 +18824,7 @@ static bool video_secondary_sensor_receive(NikonZ9State *s)
         nikon_raw_pixels_free(s->video_secondary_sensor_pixels);
         s->video_secondary_sensor_pixels=pixels;
         s->video_secondary_sensor_input_frame=s->raw_temporal_input_frames;
+        s->video_secondary_sensor_scene_epoch=s->zr_scene.epoch;
         g_free(s->video_secondary_sensor_sha256);s->video_secondary_sensor_sha256=digest;
         for (unsigned ch=0;ch<3;ch++) { g_free(s->raw_pipeline_cache[ch]);s->raw_pipeline_cache[ch]=NULL; }
     }
@@ -15542,11 +19060,30 @@ static bool engine151_write(NikonZ9State *s, hwaddr addr, uint64_t value,
     }
     if (off == 8 && s->engine151_control_model) {
         if (value != 1 || s->engine151_active[i] || !engine151_control_ready(s, i)) {
+            const uint32_t *c = s->engine151_config[i];
+            fprintf(stderr, "Z9_ENGINE151_START_REJECT i=%d value=%" PRIx64 " active=%d control_ready=%d "
+                    "hold=%d reset=%u init=%" PRIu64 " pvalid=%" PRIx64 " c1c=%x c260=%x c264=%x c400=%x c450=%x\n",
+                    i, value, s->engine151_active[i], engine151_control_ready(s, i), s->engine151_hold[i],
+                    s->engine151_reset_flags[i], (uint64_t)s->engine151_initializations[i],
+                    s->engine151_parameter_valid[i], c[0x1c/4], c[0x260/4], c[0x264/4], c[0x400/4], c[0x450/4]);
             goto invalid;
         }
         bool video = engine151_video_ready(s, i);
         if (s->engine151_capture_pixels_model && i == 0 && !video &&
             !engine151_capture_pixels(s,i,false) && !engine151_capture_queue(s)) {
+            const uint32_t *c = s->engine151_config[i], *src = s->engine1518[0].config;
+            const uint32_t *h = s->engine1543_latched[1], *a = s->engine1542_config[1];
+            fprintf(stderr, "Z9_ENGINE151_VIDEO_REJECT i=%d w=%u h=%u a38=%x a3c=%x src_b0=%u src_b4=%u src_bc=%u "
+                    "src_c0=%u src_c4=%x src_d4=%x pend=%x a1543=%d held=%d h2=%x h4=%x c200=%x c204=%x c208=%x "
+                    "c20c=%x c210=%x c214=%x c218=%x c21c=%x c220=%x c400=%x c450=%x c430=%x c434=%x c480=%x c484=%x "
+                    "c740=%x:%x h200=%x:%x c9c0=%x:%x h208=%x:%x c9a0=%x c9a4=%x c900=%x:%x c980=%x:%x c454=%x last=%" PRIx64 " frames=%" PRIu64 "\n",
+                    i, a[0x4c/4], a[0x50/4], a[0x38/4], a[0x3c/4], src[0xb0/4], src[0xb4/4], src[0xbc/4],
+                    src[0xc0/4], src[0xc4/4], src[0xd4/4], s->engine151_pending[i], s->engine1543_active[1],
+                    s->engine1543_held[1], h[2], h[4], c[0x200/4], c[0x204/4], c[0x208/4], c[0x20c/4],
+                    c[0x210/4], c[0x214/4], c[0x218/4], c[0x21c/4], c[0x220/4], c[0x400/4], c[0x450/4],
+                    c[0x430/4], c[0x434/4], c[0x480/4], c[0x484/4], c[0x740/4], c[0x744/4], h[0x200/4],
+                    h[0x204/4], c[0x9c0/4], c[0x9c4/4], h[0x208/4], h[0x20c/4], c[0x9a0/4], c[0x9a4/4],
+                    c[0x904/4], c[0x900/4], c[0x984/4], c[0x980/4], c[0x454/4], s->primary_d980_last_physical, s->primary_d980_frames);
             goto invalid;
         }
         memcpy(s->engine151_latched[i], s->engine151_config[i], sizeof(s->engine151_latched[i]));
@@ -15976,6 +19513,16 @@ static bool engine1543_capture_ready(NikonZ9State *s, unsigned j)
  * rule pinned to that original request, not a physical EXPEED specification.
  * The two alternating header pairs refer to an internal stream; never alias
  * them to RAM or reuse the finite-photo RAM-to-NV16 completion producer. */
+/* The 1518 source words of the video preview path. A movie live view started
+ * with a RAW file type (R3D/N-RAW, e.g. replayed settings at power-on) writes
+ * the header START before it programs 1518; header START is not pixel
+ * readiness (see the retained-start note), so an unprogrammed source does
+ * not veto it. A programmed source must still match the header. */
+static bool engine1543_video_source_configured(const uint32_t *src)
+{
+    return src[0xbc/4] || src[0xc0/4] || src[0xb0/4] || src[0xb4/4];
+}
+
 static bool engine1543_video_ready(NikonZ9State *s, unsigned j)
 {
     if (!s->engine1543_video_control_model || !s->engine1543_capture_control_model || j != 1) {
@@ -15988,11 +19535,13 @@ static bool engine1543_video_ready(NikonZ9State *s, unsigned j)
             s->engine1543_buffer_valid[j] != UINT64_C(0x000f000f000f000f) ||
             (a[1] != 0x202 && a[1] != 0x200 &&
              !(s->video_receiver_before_supplier_model && a[1]==2)) || a[2] != 0x0f010000 || a[3] != 0x71200410 || a[4] != 1 ||
-            !a[0x4c/4] || !a[0x50/4] || a[0x4c/4] > 4096 || a[0x50/4] > 2160 ||
+            /* up to 8192x4320: ZR H.265 5.4K posts 5376x3024 here */
+            !a[0x4c/4] || !a[0x50/4] || a[0x4c/4] > 8192 || a[0x50/4] > 4320 ||
             ((a[0x4c/4] | a[0x50/4]) & 1) || a[0x4c/4] * 9 != a[0x50/4] * 16 ||
             a[0x38/4] != ((a[0x4c/4] * 3 + 255) & ~255U) || a[0x3c/4] != a[0x38/4] ||
-            src[0xbc/4] != 1 || src[0xc0/4] != 1 ||
-            src[0xb0/4] != a[0x4c/4] * 3 || src[0xb4/4] != src[0xb0/4] ||
+            (engine1543_video_source_configured(src) &&
+             (src[0xbc/4] != 1 || src[0xc0/4] != 1 ||
+              src[0xb0/4] != a[0x4c/4] * 3 || src[0xb4/4] != src[0xb0/4])) ||
             s->capture_nv16_requested || s->engine1542_pending[11] || s->engine1542_pending[1]) {
         return false;
     }
@@ -16001,7 +19550,11 @@ static bool engine1543_video_ready(NikonZ9State *s, unsigned j)
     /* Original486 uses the second observed internal bank topology.
      * Neither token represents CPU RAM; all four rows must agree. */
     uint64_t alternate = c[0x280/4] | ((uint64_t)c[0x284/4] << 32);
-    if (alternate != UINT64_C(0xe000f780) && alternate != UINT64_C(0xe0043800)) {
+    /* Observed topologies: 0xe000f780, 0xe0043800 and, for 5.4K (5376x3024),
+     * a single bank (alternate == 0xe0000000). Any internal 0xe....... token
+     * is accepted; the per-row plane pointers below must still match exactly. */
+    if (alternate != UINT64_C(0xe000f780) && alternate != UINT64_C(0xe0043800) &&
+        (alternate >> 28) != 0xe) {
         return false;
     }
     const uint64_t bases[4] = {
@@ -16130,18 +19683,42 @@ static bool engine1543_control_write(NikonZ9State *s, unsigned i,
                                     hwaddr addr, uint64_t value)
 {
     unsigned j = i - 10, mode = value & 3;
-    bool stop_ack = s->engine1543_stop_ack_model && mode == 0 && s->engine1543_active[j];
+    /* photo2: in PHOTO mode (selector57 == 2), stopping LV IMPRSZ (j == 0)
+     * must acknowledge immediately (header bit 5) so LV stop does not stall
+     * ~1 s and miss the still exposure window on 2nd+ captures. Keep VIDEO
+     * mode untouched so H.265 REC start/stop semantics stay unchanged. */
+    bool photo_stop_ack = s->zr_photo_capture_model && s->zr_mcu_photo_mode && j == 0;
+    bool stop_ack = (s->engine1543_stop_ack_model || photo_stop_ack) &&
+                    mode == 0 && s->engine1543_active[j];
     bool current_video = engine1543_video_ready(s, j);
     bool retained_video = mode==1 && !current_video && engine1543_retained_video_start(s,j,value);
     bool video = current_video || retained_video;
-    bool rearm = mode == 3 && !video && s->engine1543_active[j] && capture_stream_can_rearm(s, j);
+    /* R3D zoom live view rearms its held stripe job (103) every frame. */
+    bool zoom_rearm = mode == 3 && !video && j == 1 && s->engine1543_active[j] &&
+        !s->capture_nv16_requested && (s->engine1543_zoom_owned || primary_d980_zoom_live(s));
+    bool rearm = mode == 3 && !video && s->engine1543_active[j] && (zoom_rearm || capture_stream_can_rearm(s, j));
     if (value & ~0x103u ||
         (mode == 1 && ((!engine1543_ready(s, j) && !retained_video) || s->engine1543_active[j])) ||
         (mode == 3 && s->engine1543_active[j] && !rearm)) {
+        if (mode == 1 && j == 1) {
+            const uint32_t *c = s->engine1542_config[11], *a = s->engine1542_config[1];
+            const uint32_t *src = s->engine1518[0].config;
+            fprintf(stderr, "Z9_ENGINE1543_START_REJECT j=%u valid=%u buf=%016" PRIx64 " active=%d known=%d "
+                    "c1=%x c2=%x c3=%x c4=%x alt=%x:%x a1=%x a2=%x a3=%x a4=%x w=%u h=%u a38=%x a3c=%x "
+                    "src_bc=%u src_c0=%u src_b0=%u src_b4=%u pend11=%x pend1=%x nv16=%d "
+                    "p200=%x:%x p208=%x:%x p280=%x:%x\n",
+                    j, s->engine1543_valid[j], s->engine1543_buffer_valid[j], s->engine1543_active[j],
+                    s->engine1543_video_program_known, c[1], c[2], c[3], c[4], c[0x284/4], c[0x280/4],
+                    a[1], a[2], a[3], a[4], a[0x4c/4], a[0x50/4], a[0x38/4], a[0x3c/4],
+                    src[0xbc/4], src[0xc0/4], src[0xb0/4], src[0xb4/4], s->engine1542_pending[11],
+                    s->engine1542_pending[1], s->capture_nv16_requested,
+                    c[0x204/4], c[0x200/4], c[0x20c/4], c[0x208/4], c[0x284/4], c[0x280/4]);
+        }
         unknown_access(s, addr, value, 4, true);
         return true;
     }
     if (s->capture_nv16_model && j == 1 && mode == 1 && !video && !capture_nv16_prepare(s)) {
+        capture_nv16_reject_dump(s);
         unknown_access(s, addr, value, 4, true); return true;
     }
     if (rearm) {
@@ -16151,8 +19728,13 @@ static bool engine1543_control_write(NikonZ9State *s, unsigned i,
     s->engine1542_config[i][1] = value;
     s->engine1543_valid[j] |= 1;
     if (mode == 1) {
+        /* A zoom stripe job must not replace the retained video program. */
+        bool zoom_job = j == 1 && !video && s->capture_nv16_zoom;
+        s->engine1543_zoom_owned = zoom_job;
+        if (!zoom_job) {
         memcpy(s->engine1543_latched[j], s->engine1542_config[i],
                sizeof(s->engine1543_latched[j]));
+        }
         s->engine1543_active[j] = true;
         s->engine1543_held[j] = false;
         s->engine1543_starts[j]++;
@@ -16169,6 +19751,7 @@ static bool engine1543_control_write(NikonZ9State *s, unsigned i,
         if (s->engine1543_active[j]) {
             s->engine1543_stops[j]++;
         }
+        if (j == 1) { s->engine1543_zoom_owned = false; }
         s->engine1543_active[j] = s->engine1543_held[j] = false;
     } else if (mode == 2 && s->engine1543_active[j]) {
         s->engine1543_held[j] = true;
@@ -16236,10 +19819,12 @@ static char *get_engine1543_control_state(Object *obj, Error **errp)
 static void engine153_deferred_try(NikonZ9State *s);
 #include "nikon-z9-d980.h"
 #include "nikon-z9-jpeg.h"
+#include "nikon-z9-jpeg-decode.h"
 
 
 #include "nikon-z9-thumbnail-nv16.h"
 #include "nikon-expeed-video-preview.h"
+#include "nikon-expeed-playback-resize.h"
 
 static const unsigned engine1542_ram_input_offsets[] = {
     4, 8, 0xc, 0x10, 0x20, 0x24, 0x28, 0x2c,
@@ -16379,6 +19964,16 @@ static bool engine1542_write(NikonZ9State *s, hwaddr addr, uint64_t value,
     if (s->engine1543_control_model && i >= 10 && i < 13 && off == 4) {
         return engine1543_control_write(s, i, addr, value);
     }
+    if (i == 1 && off == 4 && (value & 3) == 1 && value != 0x3801 &&
+        playback_resize_transfer(s, value)) {
+        return true;
+    }
+    if (!s->engine1542_playback_disabled && i >= 3 && i <= 9 && off == 4 && value == 1 &&
+        s->engine1542_playback_jobs) {
+        /* Playback starts output B6 (no RAM address) after the A1 job. */
+        s->engine1542_config[i][1] = value;
+        return true;
+    }
     if (s->video_preview_model && i == 1 && off == 4 && (value & 3) == 1) {
         if (value != 0x3801 || !video_preview_transfer(s)) {
             unknown_access(s, addr, value, size, true);
@@ -16424,6 +20019,7 @@ static bool engine1542_write(NikonZ9State *s, hwaddr addr, uint64_t value,
         unsigned bank = (off - 0x200) / 0x200;
         unsigned bit = (((off - 0x200) & 0x1ff) / 0x80) * 16 + (off & 0x7f) / 4;
         s->raw_pipeline_bank_written[bank] |= UINT64_C(1) << bit;
+        s->raw_pipeline_bank_writes++; s->raw_pipeline_bank_write_ns=qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     }
     raw_pipeline_irq_update(s);
     if (s->engine1543_control_model && i >= 10 && i < 13) {
@@ -16659,11 +20255,17 @@ static void engine153_irq_update(NikonZ9State *s, unsigned bank)
 /* Native606 submits another physical buffer while the previous bank still
  * awaits input. Admission may name a fully submitted D980 slot, but completion
  * below still requires a new actual DMA to that exact physical address. */
+static bool engine153_zoom_deferred(NikonZ9State *s)
+{
+    /* The zoom live view queues 153 on RAM rows the stream fills next. */
+    return s->engine153_inplace_identity_model && primary_d980_zoom_live(s);
+}
+
 static bool engine153_future_source(NikonZ9State *s, uint64_t source)
 {
     if (sensor_pool_find(s,source) || sensor_request_has_source(s,source)) { return true; }
     const uint32_t *d=s->primary_d980_submitted;
-    if (!s->engine153_deferred_input_model || !s->primary_d980_submits ||
+    if (!(s->engine153_deferred_input_model || engine153_zoom_deferred(s)) || !s->primary_d980_submits ||
         d[7]>1 || d[0]!=s->primary_d980_cache_format ||
         (d[1]>>16)!=s->primary_d980_cache_width ||
         (d[2]>>16)!=s->primary_d980_cache_height ||
@@ -16673,7 +20275,9 @@ static bool engine153_future_source(NikonZ9State *s, uint64_t source)
         uint64_t encoded=d[at] | ((uint64_t)d[at+1]<<32);
         if (encoded==source+UINT64_C(0x400000000)) { return true; }
     }
-    return false;
+    uint64_t extra;
+    return engine153_zoom_deferred(s) && primary_d980_zoom_extra_row(s,&extra) &&
+           extra==source+UINT64_C(0x400000000);
 }
 
 static bool engine153_frame_pass(NikonZ9State *s, unsigned bank, bool validate_only)
@@ -16699,11 +20303,14 @@ static bool engine153_frame_pass(NikonZ9State *s, unsigned bank, bool validate_o
         c[0x98 / 4] || c[0x9c / 4] || c[0xa0 / 4] ||
         !s->primary_d980_frames || !s->primary_d980_cache ||
         (s->sensor_pool_model && !validate_only && (!sensor || sensor->nr_bank)) ||
-        (!validate_only && (s->engine153_consumed_dma_frame[bank] == frame ||
+        /* Zoom live view: firmware paces its own pipeline and may take any
+         * ring row the stream has already written in this view. */
+        (!(engine153_zoom_deferred(s) && primary_d980_zoom_row_written(s,source)) &&
+        ((!validate_only && (s->engine153_consumed_dma_frame[bank] == frame ||
         (s->engine153_alternate_bank_model &&
          MAX(s->engine153_consumed_dma_frame[0], s->engine153_consumed_dma_frame[1]) == frame))) ||
         (!sensor && source != s->primary_d980_last_physical &&
-         (!validate_only || !engine153_future_source(s,source))) || (program & 31) ||
+         (!validate_only || !engine153_future_source(s,source))))) || (program & 31) ||
         program < UINT64_C(0xa00000000) || program >= UINT64_C(0xa40000000) ||
         !dma_ram_range(s, program, sizeof(descriptor)) ||
         address_space_read(&address_space_memory, program, MEMTXATTRS_UNSPECIFIED,
@@ -16762,7 +20369,7 @@ static bool engine153_deferred_queue(NikonZ9State *s, unsigned bank)
 {
     uint32_t *c=s->engine153_config[bank];
     uint64_t program=c[0x48/4] | ((uint64_t)c[0x4c/4]<<32);
-    if (!s->engine153_deferred_input_model || s->engine153_waiting[bank] ||
+    if (!(s->engine153_deferred_input_model || engine153_zoom_deferred(s)) || s->engine153_waiting[bank] ||
         !engine153_frame_pass(s,bank,true)) { return false; }
     if (address_space_read(&address_space_memory,program,MEMTXATTRS_UNSPECIFIED,
         s->engine153_wait_descriptor[bank],0x7c0)!=MEMTX_OK) { return false; }
@@ -16774,7 +20381,7 @@ static bool engine153_deferred_queue(NikonZ9State *s, unsigned bank)
 
 static void engine153_deferred_try(NikonZ9State *s)
 {
-    if (!s->engine153_deferred_input_model) { return; }
+    if (!s->engine153_deferred_input_model && !engine153_zoom_deferred(s)) { return; }
     for (unsigned bank=0;bank<2;bank++) {
         uint32_t *c=s->engine153_config[bank];
         if (!s->engine153_waiting[bank] || s->engine153_wait_failed[bank] ||
@@ -17374,7 +20981,8 @@ static bool video_backend_drain_control(NikonZ9State *s, hwaddr addr,
     /* Native676 disables this real endpoint before hold/STOP, while ISP1
      * still receives the sensor. The local enable0 fences this receiver,
      * not the entire sensor. A reset/never-started port has no such token. */
-    bool local_fence=s->video_backend_locally_disabled[i] && !active && !c[8/4];
+    bool local_fence=s->video_backend_locally_disabled[i] && !c[8/4] &&
+        (!active || (!i && s->engine152c_stream_stopping));
     bool source_held=!(s->engine150c_active&0x4000) || (s->engine_150c_init[0x18/4]&0x4000);
     /* Native501 stops a real, active receiver after primary reset retires
      * its D980 descriptor. That descriptor admits new RAW frames; it does
@@ -17400,7 +21008,9 @@ static bool video_backend_drain_control(NikonZ9State *s, hwaddr addr,
     c[0xc/4]=1;c[8/4]=0;
     s->video_backend_locally_disabled[i]=false;
     if (i && active) { s->engine1530_active=false;s->engine1530_stops++; }
-    else if (!i && active) { s->engine152c_stream_requested=false;s->engine152c_stream_cancels++; }
+    else if (!i && active) {
+        s->engine152c_stream_requested=false;s->engine152c_stream_stopping=false;s->engine152c_stream_cancels++;
+    }
     return true;
 }
 static void video_backend_drain_tick(NikonZ9State *s)
@@ -17691,6 +21301,16 @@ static bool engine153_config_write(NikonZ9State *s, hwaddr addr,
     if ((s->engine153_frame_pass_model || s->engine153_inplace_identity_model) && (off == 4 || off == 0x2c)) {
         if (size != 4 || value > 1) { goto invalid; }
         if (off == 4) {
+            /* Zoom live view: a new job on this bank supersedes a queued
+             * one the firmware abandoned when its stream stopped. */
+            if (value && engine153_zoom_deferred(s) && s->engine153_config[bank][1] &&
+                !s->engine153_pending[bank]) {
+                if (s->engine153_waiting[bank]) {
+                    s->engine153_waiting[bank]=false;s->engine153_wait_failed[bank]=false;
+                    s->engine153_wait_cancels[bank]++;
+                }
+                s->engine153_config[bank][1]=0;
+            }
             if (value && !engine153_frame_pass(s,bank,false) &&
                 !engine153_deferred_queue(s,bank)) {
                 const uint32_t *c=s->engine153_config[bank];
@@ -17784,6 +21404,9 @@ static char *get_engine153_config_state(Object *obj, Error **errp)
 static void engine15e2_jpeg_irq_update(NikonZ9State *s)
 {
     for (unsigned b = 0; b < 2; b++) {
+        if (s->jdec[b].active) {
+            continue;   /* decode bank: jdec_irq_update owns the line */
+        }
         if (s->jpeg_ports[b].irq) {
             qemu_set_irq(s->jpeg_ports[b].irq,
                 !!(s->jpeg_ports[b].pending & s->engine15e2_config[b][0x484 / 4]));
@@ -18216,6 +21839,33 @@ static char *get_engine15e2_preflight_state(Object *obj, Error **errp)
         s->engine15e2_count_jobs, s->engine15e2_thumbnail_consumed);
 }
 
+static bool get_engine1542_playback_model(Object *obj, Error **errp)
+{ return !NIKON_Z9_LAB(obj)->engine1542_playback_disabled; }
+
+static void set_engine1542_playback_model(Object *obj, bool value, Error **errp)
+{ NIKON_Z9_LAB(obj)->engine1542_playback_disabled = !value; }
+
+static bool get_engine15e2_decode_model(Object *obj, Error **errp)
+{ return !NIKON_Z9_LAB(obj)->engine15e2_decode_disabled; }
+
+static void set_engine15e2_decode_model(Object *obj, bool value, Error **errp)
+{ NIKON_Z9_LAB(obj)->engine15e2_decode_disabled = !value; }
+
+static char *get_engine15e2_decode_state(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    GString *o = g_string_new(NULL);
+    g_string_append_printf(o, "{\"enabled\":%s,\"banks\":[", s->engine15e2_decode_disabled ? "false" : "true");
+    for (unsigned b = 0; b < 2; b++) {
+        g_string_append_printf(o, "%s{\"active\":%s,\"stage\":%u,\"width\":%u,\"height\":%u,"
+            "\"jobs\":%" PRIu64 ",\"errors\":%" PRIu64 ",\"pending\":%u,\"core\":%u}", b ? "," : "",
+            s->jdec[b].active ? "true" : "false", s->jdec[b].stage, s->jdec[b].width, s->jdec[b].height,
+            s->jdec[b].jobs, s->jdec[b].errors, s->jpeg_ports[b].pending, s->jpeg_ports[b].core);
+    }
+    g_string_append(o, "]}");
+    return g_string_free(o, false);
+}
+
 static bool get_engine15e2_result474_model(Object *obj, Error **errp)
 { return NIKON_Z9_LAB(obj)->engine15e2_result474_model; }
 
@@ -18354,6 +22004,7 @@ static bool engine15e2_config_read(NikonZ9State *s, hwaddr addr,
 {
     unsigned b, off; uint32_t mask; bool readable;
     if (!engine15e2_config_register(s, addr, &b, &off, &mask, &readable)) { return false; }
+    if (engine15e2_decode_read(s, b, off, size, value)) { return true; }
     if (engine15e2_jpeg_read(s, b, off, size, value)) { return true; }
     if (s->engine15e2_jpeg_model && (!b || s->engine15e2_alternate_bank_model) &&
         (off == 0x484 || off == 0x490 || off == 0x494)) {
@@ -18379,6 +22030,7 @@ static bool engine15e2_config_write(NikonZ9State *s, hwaddr addr,
 {
     unsigned b, off; uint32_t mask; bool readable;
     if (!engine15e2_config_register(s, addr, &b, &off, &mask, &readable)) { return false; }
+    if (engine15e2_decode_write(s, b, off, value, size)) { return true; }
     if (engine15e2_jpeg_write(s, b, off, value, size)) { return true; }
     if (s->engine15e2_jpeg_model && b == s->engine15e2_active_bank &&
         (s->engine15e2_jpeg_requested || s->engine15e2_jpeg_pending) && off != 0x484) {
@@ -18542,6 +22194,25 @@ static char *get_backend_program_epoch_state(Object *obj, Error **errp)
         s->backend_program_dirty ? "true" : "false");
 }
 
+/* +8=0 closes the receiver for the next frame. The frame already on the sensor
+ * input runs to its end and raises its normal packet completion (status bit2).
+ * C2.00 relies on it: 40ec985c clears its own flag 4, writes +8=0 (40e31190)
+ * and waits up to 1000 ms for bit2 before it drains the port through +c.
+ * Without a running source there is no such frame and the stop is immediate. */
+static bool engine152c_stream_frame_running(NikonZ9State *s)
+{
+    return s->video_raw_transport_model && s->event_timing_active &&
+        !s->primary_reset_stage && video_raw_descriptor(s) &&
+        (s->engine150c_active&0x4000) && !(s->engine_150c_init[0x18/4]&0x4000) &&
+        !(s->video_forced_stop_model && (s->engine150c_stop_requested&0x4000));
+}
+static void engine152c_stream_stop(NikonZ9State *s)
+{
+    if (!s->engine152c_stream_requested) { return; }
+    s->engine152c_stream_requested=false;s->engine152c_stream_stopping=false;
+    s->engine152c_stream_cancels++;
+}
+
 static bool engine152c_stream_start(NikonZ9State *s)
 {
     const uint32_t *c=s->engine152c_config[0], *d=s->engine152c_config[1];
@@ -18645,12 +22316,16 @@ static char *get_engine152c_stream_state(Object *obj, Error **errp)
     NikonZ9State *s=NIKON_Z9_LAB(obj);
     GString *out=g_string_new(NULL);
     g_string_append_printf(out,"{\"enabled\":%s,\"byte_transport_enabled\":%s,\"requested\":%s,"
+        "\"stopping\":%s,\"last_frames\":%" PRIu64 ",\"last_dropped\":%" PRIu64 ","
         "\"requests\":%" PRIu64 ",\"cancels\":%" PRIu64 ",\"jobs\":%" PRIu64 ","
         "\"bytes\":%" PRIu64 ",\"acks\":%" PRIu64 ",\"rejects\":%" PRIu64 ",\"pending\":%u,"
         "\"row\":%u,\"capacity\":%u,\"width_field\":%u,\"height_field\":%u,"
         "\"output_valid\":%u,\"input_valid\":%u,\"last_input\":%" PRIu64 ",\"outputs\":[",
         s->engine152c_stream_model ? "true" : "false",s->engine152c_stream_copy_model ? "true" : "false",
-        s->engine152c_stream_requested ? "true" : "false",s->engine152c_stream_requests,
+        s->engine152c_stream_requested ? "true" : "false",
+        s->engine152c_stream_stopping ? "true" : "false",s->engine152c_stream_last_frames,
+        s->engine152c_stream_last_dropped,
+        s->engine152c_stream_requests,
         s->engine152c_stream_cancels,s->engine152c_stream_jobs,s->engine152c_stream_bytes,
         s->engine152c_stream_acks,s->engine152c_stream_rejects,s->engine152c_stream_pending,
         s->engine152c_stream_row,s->engine152c_stream_capacity,s->engine152c_stream_width,
@@ -18768,12 +22443,15 @@ static bool engine152c_config_write(NikonZ9State *s, hwaddr addr,
     }
     if (!b && o==4 && value) { s->video_backend_locally_disabled[0]=false; }
     if (s->engine152c_stream_model) {
+        /* A core reset ends the closing frame as well. */
+        if (!b && (o==0 || o==4) && value && s->engine152c_stream_stopping) { engine152c_stream_stop(s); }
         if (!b && (o==0 || o==4) && value && s->engine152c_stream_requested) {
             unknown_access(s,addr,value,size,true);return true;
         }
         if (!b && o==8 && !value && s->engine152c_stream_requested) {
             s->video_backend_locally_disabled[0]=true;
-            s->engine152c_stream_requested=false;s->engine152c_stream_cancels++;
+            if (engine152c_stream_frame_running(s)) { s->engine152c_stream_stopping=true; }
+            else { engine152c_stream_stop(s); }
         }
         if (!b && o==0x1c) {
             video_backend_drain_ack(s,0,value);
@@ -18828,6 +22506,8 @@ static bool engine152c_config_write(NikonZ9State *s, hwaddr addr,
 #include "nikon-z9-wave5.h"
 #include "nikon-expeed-lossless.h"
 #include "nikon-expeed-dsp-boot.h"
+#include "nikon-zr-audio-dsp.h"
+#include "nikon-zr-battery.h"
 
 static bool get_engine152c_config_model(Object *obj, Error **errp)
 {
@@ -19960,7 +23640,41 @@ static char *get_engine1540_control_state(Object *obj, Error **errp)
         s->raw_transport[1].frame_pending, s->raw_transport[1].control_writes, s->raw_transport[1].empty_w1cs);
 }
 
+
+/* P9 diagnostics: ZR_STATS_TRACE=<max lines> logs 150c/150d register traffic
+ * with pc/lr/virtual time. Off (no getenv hit) = no behaviour change. */
+static long zr_stats_trace_left = -2;
+static void zr_stats_trace(NikonZ9State *s, const char *kind, hwaddr addr, uint64_t value)
+{
+    if (zr_stats_trace_left == -2) {
+        const char *e = getenv("ZR_STATS_TRACE");
+        zr_stats_trace_left = e ? strtol(e, NULL, 0) : -1;
+    }
+    if (zr_stats_trace_left <= 0) {
+        return;
+    }
+    if (!((addr >= 0x150c0000 && addr < 0x150c1000) || (addr >= 0x150d0000 && addr < 0x150e0000))) {
+        return;
+    }
+    zr_stats_trace_left--;
+    fprintf(stderr, "ZR_STATS_TRACE %s t=%" PRId64 " a=%08" HWADDR_PRIx " v=%08" PRIx64 " pc=%" PRIx64 " lr=%" PRIx64
+            " pend=%x act=%x m20c=%x\n", kind, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), addr, value,
+            current_cpu ? (uint64_t)ARM_CPU(current_cpu)->env.pc : 0,
+            current_cpu ? (uint64_t)ARM_CPU(current_cpu)->env.xregs[30] : 0,
+            s->statistics_pending, s->engine150c_active, s->engine_150c_init[0x20c / 4]);
+}
+
+static uint64_t unknown_read_impl(void *opaque, hwaddr addr, unsigned size);
 static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint64_t v = unknown_read_impl(opaque, addr, size);
+    if (zr_stats_trace_left != -1) {
+        zr_stats_trace(opaque, "R", addr, v);
+    }
+    return v;
+}
+
+static uint64_t unknown_read_impl(void *opaque, hwaddr addr, unsigned size)
 {
     NikonZ9State *s = opaque;
     uint64_t task_global_value=0;
@@ -20144,6 +23858,9 @@ static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
         if (addr == 0x17a0000c && s->zr_sd_empty_fixture) {
             return (*zr_control & ~1u) | 1;
         }
+        if (addr == 0x17a0000c && s->zr_sd_fault_model && s->zr_sdhci) {
+            return (*zr_control & ~1u) | !zr_sdf_present(s);
+        }
         return *zr_control;
     }
     uint32_t *usb = usb_soc_word(s, addr, size, &usb_mask);
@@ -20168,6 +23885,9 @@ static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
         return ipu_value;
     }
     uint64_t dsp_boot_value = 0;
+    if (zr_adsp_access(s, addr, &dsp_boot_value, size, false)) {
+        return dsp_boot_value;
+    }
     if (dsp_boot_status_access(s, addr, &dsp_boot_value, size, false) ||
         dsp_boot_mailbox_access(s, addr, &dsp_boot_value, size, false)) {
         return dsp_boot_value;
@@ -20195,6 +23915,7 @@ static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
     if (s->pipeline_aux_zero_input && size == 4 && !(addr & 3) &&
         addr >= 0x150d3200 && addr <= 0x150d3210) {
         s->pipeline_aux_result_reads++;
+        s->aux_reads_by_window[0]++;
         return 0; /* Original40c2212c..184 readers, explicit diagnostic input. */
     }
     if (s->pipeline_aux_zero_input && size == 4 && !(addr & 3) &&
@@ -20204,6 +23925,7 @@ static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
         /* Original40c1bd4c result packet:16 result words packed as flags
          * and36-bit values. Explicit zero diagnostic, not pixel results. */
         s->pipeline_aux_result_reads++;
+        s->aux_reads_by_window[1]++;
         return 0;
     }
     if (s->primary19bc_zero_results_input && size == 4 && !(addr & 3)) {
@@ -20220,6 +23942,7 @@ static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
     if (s->raw_pipeline_model && addr >= 0x15c00000 && addr < 0x15c00c00 &&
         size == 4 && !(addr & 3)) {
         unsigned word = (addr - 0x15c00000) / 4;
+        s->raw_histogram_reads++;
         return s->raw_histogram[word / 256][word % 256];
     }
     if (engine1542_read(s, addr, size, &engine1518_value)) {
@@ -20241,6 +23964,21 @@ static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
     int dma_off = dma_extra_offset(addr, size);
     if (dma_off >= 0) {
         return dma_read(s, dma_off, size);
+    }
+    if (s->bootstrap_fixtures && size == 4 && addr >= 0x0e001b00 && addr < 0x0e001e00 &&
+        ((addr & 255) == 0x14 || (addr & 255) == 0x18)) {
+        /* lens-focus: multi-IO input capture channels 10..12 (40c19d5c arms them).
+         * C2.00 0x40e1a554 returns {+0x14, +0x18}; 0x41374cf0 (Z-mount 42-byte lens
+         * telemetry stream) adds (cap18 - cap14) * 20 / 1000 us to the record time.
+         * Functional 50 MHz capture: +0x14 = edge of the latest lens telemetry record
+         * (ch10, synthetic AF lens stream), +0x18 = now; other channels capture "now". */
+        uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        uint64_t edge = now;
+        if ((addr & 255) == 0x14 && addr < 0x0e001c00 && s->zr_lens_af &&
+            s->zr_lens_af_state.stream_rec_ns && s->zr_lens_af_state.stream_rec_ns <= now) {
+            edge = s->zr_lens_af_state.stream_rec_ns;
+        }
+        return (uint32_t)(edge / 20);
     }
     uint32_t *multi = multi_io_word(s, addr, size);
     if (multi) {
@@ -20364,6 +24102,7 @@ static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
     }
     uint64_t stop_value;
     if (zr_primary_bank1_read(s, addr, size, &stop_value) ||
+        zr_pdaf_read(s, addr, size, &stop_value) ||
         engine150c_stop_read(s, addr, size, &stop_value)) {
         return stop_value;
     }
@@ -20468,7 +24207,13 @@ static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
             }
         }
         if ((addr & 255) == 0x48) {
-            fprintf(stderr, "Z9_FIXTURE serial ch=%u FIFO capacity=64 (unmeasured)\n", ch);
+            if (!s->zr_serial_autoclock_model || ch >= 32 ||
+                !(s->zr_serial_fifo_logged_mask & (1u << ch))) {
+                if (ch < 32) {
+                    s->zr_serial_fifo_logged_mask |= 1u << ch;
+                }
+                fprintf(stderr, "Z9_FIXTURE serial ch=%u FIFO capacity=64 (unmeasured)\n", ch);
+            }
             return 64;
         }
     }
@@ -20496,6 +24241,9 @@ static uint64_t unknown_read(void *opaque, hwaddr addr, unsigned size)
         addr >= 0x17a00034 && addr <= 0x17a0004c && (addr & 7) == 4) {
         /* Explicit diagnostic link input only. Config/BAR/DMA remain
          * strict until a real virtual endpoint has been implemented. */
+        if (addr == 0x17a00044 && zr_cfe_absent(s)) {
+            return 0;
+        }
         return (s->pcie_link_diagnostic_mask & (1u << ((addr - 0x17a00034) / 8))) ? 2 : 0;
     }
     if (s->bootstrap_fixtures && addr == 0x0d15000c && size == 4) {
@@ -20576,6 +24324,9 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
                           unsigned size)
 {
     NikonZ9State *s = opaque;
+    if (zr_stats_trace_left != -1) {
+        zr_stats_trace(s, "W", addr, value);
+    }
     if (engine15e2_config_write(s, addr, value, size)) { return; }
     if (engine152c_config_write(s, addr, value, size)) { return; }
     if (engine1544_copy_write(s, addr, value, size)) { return; }
@@ -20762,6 +24513,9 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
     if (ipu_init_write(s, addr, value, size)) {
         return;
     }
+    if (zr_adsp_access(s, addr, &value, size, true)) {
+        return;
+    }
     if (dsp_boot_csr_write(s, addr, value, size) ||
         dsp_boot_status_access(s, addr, &value, size, true) ||
         dsp_boot_mailbox_access(s, addr, &value, size, true)) {
@@ -20881,6 +24635,7 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
     }
     if (primary_d980_write(s, addr, value, size) ||
         zr_primary_bank1_write(s, addr, value, size) ||
+        zr_pdaf_write(s, addr, value, size) ||
         engine150c_stop_write(s, addr, value, size) ||
         engine150c_control_write(s, addr, value, size)) {
         return;
@@ -21036,6 +24791,9 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
         *engine_init = value;
         if (s->zr_primary_bank1_model && addr == 0x150c0248) {
             zr_primary_bank1_irq_update(s);
+        }
+        if (s->zr_pdaf.enabled && addr == 0x150c0320) {
+            zr_pdaf_irq_update(s);
         }
         if (s->engine150c_control_model && addr == 0x150c0060) {
             s->engine150c_configured |= value;
@@ -21770,9 +25528,17 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
         }
         capture_gpio_update(s);
         ccomp_gpio_update(s);
+        zr_lens_irq_update(s);
+        if (s->zr_touch_model && addr == 0x0c86f000 &&
+            !(s->gpio_irq_config[1][0] & 0x20u) && !s->zr_touch_powered) {
+            zr_touch_power(s, true);
+        }
+        zr_touch_irq_update(s);
         return;
     }
     if (ccomp_gpio_write(s, addr, value, size)) { return; }
+    if (zr_lens_gpio_write(s, addr, value, size)) { return; }
+    if (zr_touch_gpio_write(s, addr, value, size)) { return; }
     if (s->bootstrap_fixtures && size == 4 &&
         addr >= 0x0e700000 && addr < 0x0e700b00 &&
         (addr & 255) == 0x60 && !(value & ~1u)) {
@@ -21809,6 +25575,17 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
                 value & ((1u << p->word_bits) - 1);
             p->tx_queued++;
             p->written++;
+            if (ch == 8) {
+                zr_sensor_serial_word(s, value & 0xff);
+            }
+            if (zr_serial_tx_trace_mask() & (1u << ch)) {
+                CPUState *cs = current_cpu;
+                fprintf(stderr, "ZR_SERIAL_TXPIO t=%" PRId64 " ch=%u w=%04x pc=%" PRIx64
+                        " lr=%" PRIx64 "\n", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), ch,
+                        (unsigned)(value & ((1u << p->word_bits) - 1)),
+                        cs ? ARM_CPU(cs)->env.pc : 0,
+                        cs ? ARM_CPU(cs)->env.xregs[30] : 0);
+            }
             serial_pio_update(s, ch);
             serial_write_peer_schedule(s, ch);
             return;
@@ -21817,6 +25594,9 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
     uint64_t *window = bus_window(s, addr, size);
     if (s->bootstrap_fixtures && window) {
         *window = value;
+        if (s->zr_sd_card) {
+            zr_sd_dma_update(s);
+        }
         return;
     }
     if (s->bootstrap_fixtures && s->pcie_link_diagnostic_mask &&
@@ -21872,6 +25652,27 @@ static void unknown_write(void *opaque, hwaddr addr, uint64_t value,
             /* External input pins remain owned by the input source. Preserve
              * existing MCU peer writes to unrelated bits2/3 of this word. */
             value = (value & ~UINT64_C(0x30)) | (s->capture_gpio_levels << 4);
+        }
+        if (s->zr_lens_model && addr == 0x0d15100c) {
+            value = (value & ~UINT64_C(0x400)) | (s->zr_lens_rdy ? 0x400 : 0);
+        }
+        if (s->zr_touch_model && addr == 0x0d15100c) {
+            value = (value & ~UINT64_C(0x4000)) | (s->zr_touch_int_low ? 0 : 0x4000);
+        }
+        if (s->zr_touch_model && addr == 0x0d151024) {
+            value = (value & ~UINT64_C(0x80)) | (s->zr_touch_powered ? 0x80 : 0);
+        }
+        if (s->zr_mcu_peer_model && s->zr_mcu_input_hold) {
+            /* Body-MCU link inputs are owned by zr_mcu_peer_tick: 0x100c bit2
+             * TX invite (GPIO 0x21), bit3 RX invite, 0x1010 bit3 TX ack (GPIO
+             * 0x32). A firmware write of the same port word (other outputs,
+             * e.g. power sequencing) must not clear them, else the link waits
+             * in TX_INVITE forever (power framework step never completes). */
+            if (addr == 0x0d15100c) {
+                value = (value & ~UINT64_C(0xc)) | (s->syscon[0x100c / 4] & 0xc);
+            } else if (addr == 0x0d151010) {
+                value = (value & ~UINT64_C(0x8)) | (s->syscon[0x1010 / 4] & 0x8);
+            }
         }
         uint32_t previous_syscon = s->syscon[(addr - 0x0d150000) / 4];
         s->syscon[(addr - 0x0d150000) / 4] = value;
@@ -22117,6 +25918,7 @@ static const MemoryRegionOps dma_ops = {
 };
 
 #include "nikon-z9-pcie.h"
+#include "nikon-zr-sd.h"
 
 static void nikon_z9_init(MachineState *machine)
 {
@@ -22155,7 +25957,7 @@ static void nikon_z9_init(MachineState *machine)
         exit(1);
     }
 
-    if (s->service_core_event_model && (cpus != 4 || !icount_enabled())) {
+    if (s->service_core_event_model && (cpus != 4 || (!icount_enabled() && !(getenv("ZR_ALLOW_MTTCG") && getenv("ZR_ALLOW_MTTCG")[0] == '1')))) {
         error_report("service-core-event-model requires four CPUs and single-thread TCG with -icount");
         exit(1);
     }
@@ -22687,6 +26489,13 @@ static void nikon_z9_init(MachineState *machine)
         s->nor_flags = 0x80;
         s->nor_command_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nor_command_complete, s);
         s->nor_media_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nor_media_complete, s);
+        const char *persist = g_getenv("WL_ZR_NOR_PERSIST");
+        if (persist && *persist) {
+            s->nor_persist_path = g_strdup(persist);
+            s->nor_persist_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nor_persist_replay, s);
+            /* after the reset-time image load, long before MAIN reads its settings */
+            timer_mod(s->nor_persist_timer, 1000);
+        }
     } else {
         memory_region_init_ram(&s->image_ram, NULL, "z9.main-image",
                                128 * MiB, &error_fatal);
@@ -22752,12 +26561,77 @@ static void nikon_z9_init(MachineState *machine)
     gicbus = SYS_BUS_DEVICE(gic);
     sysbus_realize_and_unref(gicbus, &error_fatal);
     z9_pcie_init(s, mem, gic);
+    if (s->zr_sd_card) {
+        if (s->zr_sd_empty_fixture) {
+            error_report("zr-sd-card and zr-sd-empty-fixture are exclusive");
+            exit(1);
+        }
+        zr_sd_init(s, mem, gic);
+    }
     for (unsigned i = 0; i < 2; i++) {
         s->capture_gpio_irq[i] = qdev_get_gpio_in(gic, 59 + i - 32);
     }
     if (s->ccomp_gpio_model) {
         s->ccomp_gpio_irq = qdev_get_gpio_in(gic, 62 - 32);
         s->ccomp_gpio_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ccomp_gpio_feedback, s);
+    }
+    if (s->zr_serial_autoclock_model) {
+        s->zr_serial_autoclock_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_serial_autoclock_tick, s);
+        timer_mod(s->zr_serial_autoclock_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500000);
+    }
+    if (s->zr_mcu_peer_model) {
+        s->zr_mcu_tx_irq = qdev_get_gpio_in(gic, 57 - 32);
+        s->zr_mcu_rx_irq = qdev_get_gpio_in(gic, 58 - 32);
+        s->zr_mcu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_mcu_peer_tick, s);
+        timer_mod(s->zr_mcu_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+    }
+    if (s->zr_sensor_selfdrive_model) {
+        s->zr_sensor_selfdrive_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_sensor_selfdrive_tick, s);
+        timer_mod(s->zr_sensor_selfdrive_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 10000000);
+    }
+    if (s->zr_ui_english_model) {
+        s->zr_ui_english_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_ui_english_tick, s);
+        timer_mod(s->zr_ui_english_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000);
+    }
+    if (s->zr_nor_lv_section_model) {
+        s->zr_nor_lv_section_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_nor_lv_section_tick, s);
+        timer_mod(s->zr_nor_lv_section_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000);
+    }
+    if (s->zr_pdaf.enabled) {
+        s->zr_pdaf.stripe_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_pdaf_stripe_tick, s);
+        s->zr_pdaf.boot_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_pdaf_boot_tick, s);
+        timer_mod(s->zr_pdaf.boot_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000);
+    }
+    if (s->zr_no_standby_model) {
+        s->zr_no_standby_timer =
+            timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_no_standby_tick, s);
+        timer_mod(s->zr_no_standby_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50000);
+    }
+    if (s->zr_lens_model) {
+        s->zr_lens_rdy = true;
+        s->syscon[0x100c / 4] |= 0x400u;
+        s->zr_lens_rdy_irq = qdev_get_gpio_in(gic, 65 - 32);
+        s->zr_lens_rdy_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_lens_rdy_tick, s);
+        s->zr_lens_poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_lens_poll_tick, s);
+        timer_mod(s->zr_lens_poll_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 2000000);
+    }
+    if (s->zr_touch_model) {
+        s->zr_touch_regs[0x21] = 0x01; /* firmware version 1.00.00 */
+        s->zr_touch_int_low = false;
+        s->syscon[0x100c / 4] |= 0x4000u;
+        s->zr_touch_irq = qdev_get_gpio_in(gic, 69 - 32);
+        s->zr_touch_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, zr_touch_tick, s);
     }
     sysbus_mmio_map(gicbus, 0, 0x0d000000);
     sysbus_mmio_map(gicbus, 1, 0x0d080000);
@@ -22818,6 +26692,7 @@ static void nikon_z9_init(MachineState *machine)
         timer_mod(s->engine152c_stream_timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+33333333);
     }
     dsp_boot_init(s, gic);
+    zr_adsp_init(s, gic);
     s->wave5_realized = true;
     if (s->wave5_model && s->wave5_irq_number) {
         if (s->wave5_irq_number < 32 || s->wave5_irq_number >= 512) {
@@ -22829,6 +26704,9 @@ static void nikon_z9_init(MachineState *machine)
     s->engine151_irq[1] = qdev_get_gpio_in(gic, 0x10e - 32);
     if (s->zr_primary_bank1_model) {
         s->zr_primary_bank1_irq = qdev_get_gpio_in(gic, 0x107 - 32);
+    }
+    if (s->zr_pdaf.enabled) {
+        s->zr_pdaf.irq = qdev_get_gpio_in(gic, 0x10a - 32);
     }
     if (s->primary_empty_end_model) {
         if (!s->engine150c_control_model || !s->engine150c_stop_model) {
@@ -22844,6 +26722,15 @@ static void nikon_z9_init(MachineState *machine)
             exit(1);
         }
         statistics_load(s);
+        if (s->zr_scene.pending_spec && *s->zr_scene.pending_spec &&
+            strcmp(s->zr_scene.pending_spec, "fixture") != 0) {
+            Error *scene_err = NULL;
+            if (!zr_scene_apply(s, s->zr_scene.pending_spec, &scene_err)) {
+                error_report_err(scene_err);
+                exit(1);
+            }
+            g_clear_pointer(&s->zr_scene.pending_spec, g_free);
+        }
         if (s->raw_temporal_input_model && (!s->event1508_timing_model ||
             !s->raw_pixels || s->raw_pixels->white < 8 ||
             s->raw_pixels->width < 192 || s->raw_pixels->height < 72)) {
@@ -23097,6 +26984,10 @@ static void nikon_z9_init(MachineState *machine)
         error_report("nikon-z9-lab requires the verified eg1990 payload via -kernel");
         exit(1);
     }
+    if (s->zr_lens_af && !zr_lens_af_load_tables(machine->kernel_filename)) {
+        warn_report("zr-lens-af: no C2.00 lens tables in this MAIN, using the manual lens");
+        s->zr_lens_af = false;
+    }
 }
 
 static bool get_fixtures(Object *obj, Error **errp)
@@ -23166,6 +27057,49 @@ static void set_zr_sd_empty_fixture(Object *obj, bool value, Error **errp)
         return;
     }
     s->zr_sd_empty_fixture = value;
+}
+
+static bool get_zr_sd_card(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_sd_card;
+}
+
+static void set_zr_sd_card(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (!object_dynamic_cast(obj, MACHINE_TYPE_NAME("nikon-zr-lab")) ||
+        s->image_ram.ram || s->image_ram.rom_device) {
+        error_setg(errp, "zr-sd-card requires ZR at machine creation");
+        return;
+    }
+    s->zr_sd_card = value;
+}
+
+static bool get_zr_sd_fault_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_sd_fault_model;
+}
+
+static void set_zr_sd_fault_model(Object *obj, bool value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    if (s->image_ram.ram || s->image_ram.rom_device) {
+        error_setg(errp, "zr-sd-fault-model is immutable after realization");
+        return;
+    }
+    s->zr_sd_fault_model = value;
+}
+
+static char *get_zr_sd_drive(Object *obj, Error **errp)
+{
+    return g_strdup(NIKON_Z9_LAB(obj)->zr_sd_drive ?: "");
+}
+
+static void set_zr_sd_drive(Object *obj, const char *value, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    g_free(s->zr_sd_drive);
+    s->zr_sd_drive = g_strdup(value);
 }
 
 static void set_nand_fixture(Object *obj, bool value, Error **errp)
@@ -23510,6 +27444,16 @@ static void set_engine1548_control_model(Object *obj, bool value, Error **errp)
     NIKON_Z9_LAB(obj)->engine1548_control_model = value;
 }
 
+static bool get_zr_display_layers_model(Object *obj, Error **errp)
+{
+    return NIKON_Z9_LAB(obj)->zr_display_layers_model;
+}
+
+static void set_zr_display_layers_model(Object *obj, bool value, Error **errp)
+{
+    NIKON_Z9_LAB(obj)->zr_display_layers_model = value;
+}
+
 static bool get_engine1548_scanout_model(Object *obj, Error **errp)
 {
     return NIKON_Z9_LAB(obj)->engine1548_scanout_model;
@@ -23524,6 +27468,44 @@ static void set_engine1548_scanout_model(Object *obj, bool value, Error **errp)
     }
     s->engine1548_scanout_model = value;
     engine1548_scanout_update(s);
+}
+
+static char *get_zr_timer_state(Object *obj, Error **errp)
+{
+    CPUState *cs = qemu_get_cpu(0);
+    ARMCPU *cpu = cs ? ARM_CPU(cs) : NULL;
+    uint64_t vns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t hz = cpu && cpu->gt_cntfrq_hz ? cpu->gt_cntfrq_hz : 24000000;
+    unsigned period = cpu ? gt_cntfrq_period_ns(cpu) : 41;
+    uint64_t cnt = gt_exact_cntfrq_enabled() ? muldiv64(vns, hz, NANOSECONDS_PER_SECOND) : vns / period;
+    double guest_ns = hz ? ((double)cnt * 1e9 / (double)hz) : 0.0;
+    double drift_ppm = vns > 1000000 ? ((guest_ns - (double)vns) * 1e6 / (double)vns) : 0.0;
+    return g_strdup_printf(
+        "{\"exact_cntfrq\":%s,\"cntfrq_hz\":%" PRIu64 ",\"period_ns\":%u"
+        ",\"virtual_ns\":%" PRIu64 ",\"cntpct\":%" PRIu64 ",\"guest_ns\":%.0f,\"drift_ppm\":%.1f}",
+        gt_exact_cntfrq_enabled() ? "true" : "false", hz, period, vns, cnt, guest_ns, drift_ppm);
+}
+
+static char *get_zr_perf_state(Object *obj, Error **errp)
+{
+    NikonZ9State *s = NIKON_Z9_LAB(obj);
+    static int64_t start_us;
+    if (!start_us) { start_us = g_get_monotonic_time(); }
+    double host_s = (double)(g_get_monotonic_time() - start_us) * 1e-6;
+    double virt_s = (double)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) * 1e-9;
+    return g_strdup_printf(
+        "{\"host_s\":%.3f,\"virtual_s\":%.3f,\"speed_ratio\":%.4f"
+        ",\"wave5_encode_ms\":%.2f,\"wave5_frames\":%" PRIu64 ",\"wave5_hw_frames\":%" PRIu64
+        ",\"raw_yuv_ms\":%.2f,\"raw_yuv_frames\":%" PRIu64
+        ",\"video_raw_pack_ms\":%.2f,\"he_encode_ms\":%.2f,\"he_decode_ms\":%.2f"
+        ",\"raw_pipeline_frames\":%" PRIu64 ",\"video_raw_encode_jobs\":%" PRIu64 "}",
+        host_s, virt_s, host_s > 0.001 ? virt_s / host_s : 0.0,
+        (double)wl_perf_wave5_encode_us * 1e-3, wl_perf_wave5_frames, wl_perf_wave5_hw_frames,
+        (double)nikon_perf_raw_yuv_us * 1e-3, nikon_perf_raw_yuv_frames,
+        (double)nikon_perf_video_raw_pack_us * 1e-3,
+        (double)nikon_perf_he_encode_us * 1e-3,
+        (double)nikon_perf_he_decode_us * 1e-3,
+        s->raw_pipeline_frames, s->video_raw_encode_jobs);
 }
 
 static void nikon_z9_class_init(ObjectClass *oc, const void *data)
@@ -23562,6 +27544,67 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "engine150d-readback-state", get_engine150d_readback_state, NULL);
     object_class_property_add_bool(oc, "nand-fixture", get_nand_fixture, set_nand_fixture);
     object_class_property_add_bool(oc, "zr-sd-empty-fixture", get_zr_sd_empty_fixture, set_zr_sd_empty_fixture);
+    object_class_property_add_bool(oc, "zr-sd-card", get_zr_sd_card, set_zr_sd_card);
+    object_class_property_add_str(oc, "zr-sd-drive", get_zr_sd_drive, set_zr_sd_drive);
+    object_class_property_add_bool(oc, "zr-sd-fault-model", get_zr_sd_fault_model, set_zr_sd_fault_model);
+    object_class_property_add_str(oc, "zr-sd-fault", zr_sdf_get, zr_sdf_set);
+    object_class_property_add_str(oc, "zr-cfe-media", zr_cfe_get, zr_cfe_set);
+    object_class_property_add_bool(oc, "zr-serial-autoclock-model", get_zr_serial_autoclock_model, set_zr_serial_autoclock_model);
+    object_class_property_add_bool(oc, "zr-mcu-peer-model", get_zr_mcu_peer_model, set_zr_mcu_peer_model);
+    object_class_property_add_bool(oc, "zr-mcu-input-hold", get_zr_mcu_input_hold, set_zr_mcu_input_hold);
+    object_class_property_add_bool(oc, "zr-boot-video", get_zr_boot_video, set_zr_boot_video);
+    object_class_property_add_str(oc, "zr-code-patch", get_zr_code_patch, set_zr_code_patch);
+    object_class_property_add_bool(oc, "zr-audio-dsp-handshake", get_zr_audio_dsp_handshake, set_zr_audio_dsp_handshake);
+    object_class_property_add_bool(oc, "zr-audio-dsp-model", get_zr_audio_dsp_model, set_zr_audio_dsp_model);
+    object_class_property_add_str(oc, "zr-battery", get_zr_battery, set_zr_battery);
+    object_class_property_add_str(oc, "zr-audio-dsp-state", get_zr_audio_dsp_state, NULL);
+    object_class_property_add_str(oc, "serial5-pcm-selfdrive", get_serial5_pcm_selfdrive, set_serial5_pcm_selfdrive);
+    object_class_property_add_bool(oc, "serial5-pcm-source-clock", get_serial5_pcm_source_clock, set_serial5_pcm_source_clock);
+    object_class_property_add_bool(oc, "event-period-from-encoder", get_event_period_from_encoder, set_event_period_from_encoder);
+    object_class_property_add_bool(oc, "zr-extended-shutter-model", get_zr_extended_shutter_model, set_zr_extended_shutter_model);
+    object_class_property_add(oc, "serial5-pcm-frame-ns", "uint64", get_serial5_pcm_frame_ns, set_serial5_pcm_frame_ns, NULL, NULL);
+    object_class_property_add_str(oc, "zr-audio-sim", get_zr_audio_sim, set_zr_audio_sim);
+    object_class_property_add_str(oc, "zr-ram-poke", get_zr_ram_poke, set_zr_ram_poke);
+    object_class_property_add_str(oc, "zr-audio-meter", get_zr_audio_meter, set_zr_audio_meter);
+    object_class_property_add_str(oc, "zr-mcu-key-input", NULL, set_zr_mcu_key_input);
+    object_class_property_add_str(oc, "zr-mcu-rx", NULL, set_zr_mcu_rx);
+    object_class_property_add_str(oc, "zr-mcu-state", get_zr_mcu_state, NULL);
+    object_class_property_add_bool(oc, "zr-sensor-selfdrive-model", get_zr_sensor_selfdrive_model, set_zr_sensor_selfdrive_model);
+    object_class_property_add_bool(oc, "zr-still-scene", get_zr_still_scene, set_zr_still_scene);
+    object_class_property_add_str(oc, "zr-scene", get_zr_scene, set_zr_scene);
+    object_class_property_add_str(oc, "zr-scene-state", get_zr_scene_state, NULL);
+    object_class_property_add_str(oc, "zr-faces", get_zr_faces, set_zr_faces);
+    object_class_property_add_str(oc, "zr-faces-state", get_zr_faces_state, NULL);
+    object_class_property_add_bool(oc, "zr-nor-lv-section-model", get_zr_nor_lv_section_model, set_zr_nor_lv_section_model);
+    object_class_property_add_bool(oc, "zr-nor-lv-section-framed", get_zr_nor_lv_section_framed, NULL);
+    object_class_property_add_bool(oc, "zr-pdaf-model", get_zr_pdaf_model, set_zr_pdaf_model);
+    object_class_property_add_str(oc, "zr-pdaf-state", get_zr_pdaf_state, NULL);
+    object_class_property_add_str(oc, "zr-pdaf-target", get_zr_pdaf_target, set_zr_pdaf_target);
+    object_class_property_add_str(oc, "zr-timer-state", get_zr_timer_state, NULL);
+    object_class_property_add_str(oc, "zr-perf-state", get_zr_perf_state, NULL);
+    object_class_property_add_bool(oc, "zr-lv-ae-model", get_zr_lv_ae_model, set_zr_lv_ae_model);
+    object_class_property_add_str(oc, "zr-lv-ae-state", get_zr_lv_ae_state, NULL);
+    object_class_property_add_bool(oc, "zr-photo-capture-model", get_zr_photo_capture_model, set_zr_photo_capture_model);
+    object_class_property_add_str(oc, "zr-photo-capture-delay-ms", get_zr_photo_capture_delay_ms, set_zr_photo_capture_delay_ms);
+    object_class_property_add_str(oc, "zr-still-scene-state", get_zr_still_scene_state, NULL);
+    object_class_property_add_bool(oc, "zr-ui-english-model", get_zr_ui_english_model, set_zr_ui_english_model);
+    object_class_property_add_bool(oc, "zr-no-standby-model", get_zr_no_standby_model, set_zr_no_standby_model);
+    object_class_property_add_bool(oc, "zr-lens-model", get_zr_lens_model, set_zr_lens_model);
+    object_class_property_add_bool(oc, "zr-lens-af", get_zr_lens_af, set_zr_lens_af);
+    object_class_property_add_bool(oc, "zr-lens-attached", get_zr_lens_attached, set_zr_lens_attached);
+    object_class_property_add_str(oc, "zr-lens-state", get_zr_lens_state, NULL);
+    object_class_property_add_str(oc, "zr-lens-replies", get_zr_lens_replies, set_zr_lens_replies);
+    object_class_property_add_str(oc, "zr-lens-af-overlay", get_zr_lens_af_overlay, set_zr_lens_af_overlay);
+    object_class_property_add(oc, "zr-lens-focus", "int", get_zr_lens_focus,
+                              set_zr_lens_focus, NULL, NULL);
+    object_class_property_add(oc, "zr-lens-focus-ring", "int", get_zr_lens_focus_ring,
+                              set_zr_lens_focus_ring, NULL, NULL);
+    object_class_property_add_str(oc, "zr-lens-focus-state", get_zr_lens_focus_state, NULL);
+    object_class_property_add_bool(oc, "zr-lens-mf-switch", get_zr_lens_mf_switch, set_zr_lens_mf_switch);
+    object_class_property_add_bool(oc, "zr-touch-model", get_zr_touch_model, set_zr_touch_model);
+    object_class_property_add_str(oc, "zr-touch", get_zr_touch, set_zr_touch);
+    object_class_property_add_str(oc, "zr-touch-state", get_zr_touch_state, NULL);
+    object_class_property_add_bool(oc, "zr-nonstop-unknown", get_zr_nonstop_unknown, set_zr_nonstop_unknown);
     object_class_property_add_bool(oc, "zr-dsi-command-model", get_zr_dsi_command_model, set_zr_dsi_command_model);
     object_class_property_add_str(oc, "zr-dsi-state", get_zr_dsi_state, NULL);
     object_class_property_add_bool(oc, "zr-lcd-control-fixture", get_zr_lcd_control_fixture, set_zr_lcd_control_fixture);
@@ -23711,6 +27754,8 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "primary-d980-source-notify-model", get_primary_d980_source_notify_model, set_primary_d980_source_notify_model);
     object_class_property_add_str(oc, "primary-d980-source-notify-state", get_primary_d980_source_notify_state, NULL);
     object_class_property_add_bool(oc, "primary-d980-live-single-model", get_primary_d980_live_single_model, set_primary_d980_live_single_model);
+    object_class_property_add_bool(oc, "r3d-zoom-live-disable", get_r3d_zoom_live_disable, set_r3d_zoom_live_disable);
+    object_class_property_add_str(oc, "r3d-zoom-live-state", get_r3d_zoom_live_state, NULL);
     object_class_property_add_bool(oc, "primary-d980-prepared-start-model", get_primary_d980_prepared_start_model, set_primary_d980_prepared_start_model);
     object_class_property_add_str(oc, "primary-d980-prepared-start-state", get_primary_d980_prepared_start_state, NULL);
     object_class_property_add_bool(oc, "primary-d980-channel-boundary-model", get_primary_d980_channel_boundary_model, set_primary_d980_channel_boundary_model);
@@ -23724,6 +27769,9 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "engine15e2-preflight-model", get_engine15e2_preflight_model, set_engine15e2_preflight_model);
     object_class_property_add_str(oc, "engine15e2-preflight-state", get_engine15e2_preflight_state, NULL);
     object_class_property_add_bool(oc, "engine15e2-result474-model", get_engine15e2_result474_model, set_engine15e2_result474_model);
+    object_class_property_add_bool(oc, "engine15e2-decode-model", get_engine15e2_decode_model, set_engine15e2_decode_model);
+    object_class_property_add_bool(oc, "engine1542-playback-model", get_engine1542_playback_model, set_engine1542_playback_model);
+    object_class_property_add_str(oc, "engine15e2-decode-state", get_engine15e2_decode_state, NULL);
     object_class_property_add_bool(oc, "engine15e2-limit-disabled-model", get_engine15e2_limit_disabled_model, set_engine15e2_limit_disabled_model);
     object_class_property_add_str(oc, "engine15e2-limit-disabled-state", get_engine15e2_limit_disabled_state, NULL);
     object_class_property_add_bool(oc, "engine15e2-deferred-input-model", get_engine15e2_deferred_input_model, set_engine15e2_deferred_input_model);
@@ -23752,6 +27800,7 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc,"video-nr-reset-state",get_video_nr_reset_state,NULL);
     object_class_property_add_bool(oc, "wave5-vpu-model", get_wave5_model, set_wave5_model);
     object_class_property_add_bool(oc, "wave5-lossless", get_wave5_lossless, set_wave5_lossless);
+    object_class_property_add_bool(oc, "wave5-sync-completion", get_wave5_sync_completion, set_wave5_sync_completion);
     object_class_property_add_bool(oc, "dsp-boot-mailbox-model", get_dsp_boot_mailbox_model, set_dsp_boot_mailbox_model);
     object_class_property_add_str(oc, "dsp-boot-mailbox-state", get_dsp_boot_mailbox_state, NULL);
     object_class_property_add_bool(oc, "dsp-session-init-model", get_dsp_session_init_model, set_dsp_session_init_model);
@@ -23760,6 +27809,7 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "dsp-correction-init-model", get_dsp_correction_init_model, set_dsp_correction_init_model);
     object_class_property_add_str(oc, "dsp-correction-state", get_dsp_correction_state, NULL);
     object_class_property_add_bool(oc, "wave5-host-codec-diagnostic", get_wave5_diagnostic, set_wave5_diagnostic);
+    object_class_property_add_bool(oc, "wave5-decode-model", get_wave5_decode_model, set_wave5_decode_model);
     object_class_property_add_str(oc, "wave5-vpu-state", get_wave5_state, NULL);
     object_class_property_add_str(oc, "wave5-irq", get_wave5_irq, set_wave5_irq);
     object_class_property_add_bool(oc,"video-processing-config-model",get_video_processing_config_model,set_video_processing_config_model);
@@ -23898,6 +27948,10 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc,"capture-frame-pool-state",get_capture_frame_pool_state,NULL);
     object_class_property_add_bool(oc, "raw-pipeline-model", get_raw_pipeline_model, set_raw_pipeline_model);
     object_class_property_add_str(oc, "raw-pipeline-state", get_raw_pipeline_state, NULL);
+    object_class_property_add_bool(oc, "raw-pipeline-prompt-retry-model", get_raw_pipeline_prompt_retry_model, set_raw_pipeline_prompt_retry_model);
+    object_class_property_add_bool(oc, "video-companion-stream-model", get_video_companion_stream_model, set_video_companion_stream_model);
+    object_class_property_add_bool(oc, "encoder-source-backpressure-model", get_encoder_source_backpressure_model, set_encoder_source_backpressure_model);
+    object_class_property_add_str(oc, "video-companion-stream-state", get_video_companion_stream_state, NULL);
     object_class_property_add_bool(oc, "raw-pipeline-1514-completion-model",
         get_raw_pipeline_1514_completion_model, set_raw_pipeline_1514_completion_model);
     object_class_property_add_str(oc, "raw-pipeline-1514-completion-state",
@@ -23932,6 +27986,7 @@ static void nikon_z9_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "engine1548-state", get_engine1548_state, NULL);
     object_class_property_add_str(oc, "engine1548-source-state", get_engine1548_source_state, NULL);
     object_class_property_add_bool(oc, "engine1548-scanout-model", get_engine1548_scanout_model, set_engine1548_scanout_model);
+    object_class_property_add_bool(oc, "zr-display-layers-model", get_zr_display_layers_model, set_zr_display_layers_model);
     object_class_property_add_str(oc, "engine1548-scanout-state", get_engine1548_scanout_state, NULL);
     object_class_property_add_bool(oc, "adc-fixture", get_adc_fixture, set_adc_fixture);
     object_class_property_add_str(oc, "adc-input", NULL, set_adc_input);
@@ -23966,6 +28021,8 @@ static void nikon_z9_finalize(Object *obj)
     if (s->serial_write_peer_source_hash) { g_checksum_free(s->serial_write_peer_source_hash); }
     if (s->serial_write_peer_wire_hash) { g_checksum_free(s->serial_write_peer_wire_hash); }
     g_free(s->statistics_raw_path);
+    zr_scene_cleanup(s);
+    g_free(s->zr_face_det.spec);
     nikon_raw_pixels_free(s->raw_pixels);
     g_free(s->primary_d980_cache);
     g_free(s->video_raw_packet_extra);

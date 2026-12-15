@@ -4,6 +4,7 @@ from pathlib import Path
 import argparse
 import shutil
 import subprocess
+import sys
 
 p = argparse.ArgumentParser()
 p.add_argument('source', type=Path)
@@ -35,6 +36,14 @@ if subprocess.run(command + ['--forward', '--dry-run'], cwd=root,
 elif subprocess.run(command + ['--reverse', '--dry-run'], cwd=root,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
     raise SystemExit('Unexpected DesignWare source: DMA patch cannot be verified')
+cntfrq_patch = here / 'arm-exact-cntfrq.patch'
+command = ['patch', '--batch', '--fuzz=0', '-p1', '-i', str(cntfrq_patch)]
+if subprocess.run(command + ['--forward', '--dry-run'], cwd=root,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+    subprocess.run(command + ['--forward'], cwd=root, check=True)
+elif subprocess.run(command + ['--reverse', '--dry-run'], cwd=root,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+    raise SystemExit('Unexpected ARM source: exact CNTFRQ patch cannot be verified')
 for overlay in here.glob('nikon-*'):
     if overlay.suffix in ('.c', '.h'):
         target=root/'hw/arm'/overlay.name
@@ -50,6 +59,9 @@ for filename, marker, addition in [
      '\nCONFIG_GENERIC_LOADER=y\n'),
     ('configs/devices/aarch64-softmmu/default.mak', 'CONFIG_NVME_PCI=y',
      '\nCONFIG_NVME_PCI=y\n'),
+    # Optional ZR microSD slot (zr-sd-card=on): generic SDHCI + sd-card.
+    ('configs/devices/aarch64-softmmu/default.mak', 'CONFIG_SDHCI=y',
+     '\nCONFIG_SDHCI=y\n'),
 ]:
     path = root / filename
     body = path.read_text()
@@ -81,6 +93,8 @@ for line in (
     "arm_ss.add(when: 'CONFIG_NIKON_Z9_LAB', if_true: files('nikon-zr-lab.c'))\n",
     "arm_ss.add(when: 'CONFIG_NIKON_Z9_LAB', if_true: dependency('x265', required: true))\n",
     "arm_ss.add(when: 'CONFIG_NIKON_Z9_LAB', if_true: dependency('x264', required: true))\n",
+    "arm_ss.add(when: 'CONFIG_NIKON_Z9_LAB', if_true: dependency('libavcodec', required: true))\n",
+    "arm_ss.add(when: 'CONFIG_NIKON_Z9_LAB', if_true: dependency('libavutil', required: true))\n",
 ):
     if line not in body:
         body = body.replace("hw_arch += {'arm': arm_ss}", line + "hw_arch += {'arm': arm_ss}")
@@ -93,7 +107,10 @@ if not library.is_file() or library.read_bytes()[:8]!=b'!<arch>\n':
 path=root/'hw/arm/meson.build';body=path.read_text()
 begin='# WONDERLANTERN_HE_CODEC_BEGIN\n';end='# WONDERLANTERN_HE_CODEC_END\n'
 quoted="'"+str(library).replace('\\','\\\\').replace("'","\\'")+"'"
-block=begin+"arm_ss.add(when: 'CONFIG_NIKON_Z9_LAB', if_true: declare_dependency(link_args: ["+quoted+", '-lstdc++']))\n"+end
+# macOS (Apple toolchain) ships libc++, not libstdc++: link the authored C++
+# codec against the platform's C++ runtime.
+cxx_runtime='-lc++' if sys.platform=='darwin' else '-lstdc++'
+block=begin+"arm_ss.add(when: 'CONFIG_NIKON_Z9_LAB', if_true: declare_dependency(link_args: ["+quoted+", '"+cxx_runtime+"']))\n"+end
 if begin in body:
     first=body.index(begin);last=body.index(end,first)+len(end);body=body[:first]+block+body[last:]
 else:body=body.replace("hw_arch += {'arm': arm_ss}",block+"hw_arch += {'arm': arm_ss}")
@@ -135,4 +152,23 @@ new = '\n'.join([
 if new not in body:
     if body.count(old) != 1:
         raise SystemExit('unexpected TCG breakpoint-removal implementation')
+    write_changed(path, body.replace(old, new, 1))
+
+# Optional ZR microSD: ACMD22 SEND_NUM_WR_BLOCKS returns the 32-bit count
+# MSB first (SD Physical Layer spec 4.3.4); upstream sends host order. The
+# original ZR driver verifies every CMD24/25 with ACMD22 and retries on a
+# mismatch, so formatting/writing never completes without this.
+path = root / 'hw/sd/sd.c'
+body = path.read_text()
+old = '''    return sd_cmd_to_sendingdata(sd, req, 0,
+                                 &sd->blk_written, sizeof(sd->blk_written));
+'''
+new = '''    uint32_t blk_written_be = cpu_to_be32(sd->blk_written);
+
+    return sd_cmd_to_sendingdata(sd, req, 0,
+                                 &blk_written_be, sizeof(blk_written_be));
+'''
+if new not in body:
+    if body.count(old) != 1:
+        raise SystemExit('unexpected SD ACMD22 implementation')
     write_changed(path, body.replace(old, new, 1))

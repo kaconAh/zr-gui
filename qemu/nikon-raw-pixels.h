@@ -52,43 +52,68 @@ static void nikon_raw_pixels_rgb(const NikonRawPixels *p, unsigned x, unsigned y
     rgb[2] = p->tone[q[p->width + 1]];
 }
 
+static uint64_t nikon_perf_raw_yuv_us;
+static uint64_t nikon_perf_raw_yuv_frames;
+
 /* Full-range BT.601 functional output. uv_half=true is NV12; false is NV16.
  * Padding is initialized, source samples remain immutable. */
 static uint8_t *nikon_raw_pixels_yuv(const NikonRawPixels *p, unsigned w,
                                    unsigned h, unsigned stride, bool uv_half)
 {
-    if (!p || !w || !h || ((w | h | stride) & 1) || w > 4096 || h > 4096 ||
-        stride < w || stride > 8192 || (uint64_t)stride * h > 16 * MiB) {
+    /* up to 8192x4320 (ZR H.265 5.4K = 5376x3024 is 16.3 MB of luma) */
+    if (!p || !w || !h || ((w | h | stride) & 1) || w > 8192 || h > 4320 ||
+        stride < w || stride > 8192 || (uint64_t)stride * h > 64 * MiB) {
         return NULL;
     }
+    int64_t t0 = g_get_monotonic_time();
     size_t ybytes = (size_t)stride * h;
     uint8_t *data = g_malloc(ybytes + ybytes / (uv_half ? 2 : 1));
     uint8_t *uv = data + ybytes;
-    memset(data, 0, ybytes);
-    memset(uv, 128, ybytes / (uv_half ? 2 : 1));
+    if (stride > w) {
+        memset(data, 0, ybytes);
+        memset(uv, 128, ybytes / (uv_half ? 2 : 1));
+    }
+    g_autofree unsigned *sx_lut = g_new(unsigned, w);
+    g_autofree unsigned *sy_lut = g_new(unsigned, h);
+    unsigned pw2 = p->width / 2, ph2 = p->height / 2;
+    for (unsigned x = 0; x < w; x++) {
+        sx_lut[x] = MIN(pw2 - 1, (uint64_t)x * pw2 / w) * 2;
+    }
+    for (unsigned y = 0; y < h; y++) {
+        sy_lut[y] = MIN(ph2 - 1, (uint64_t)y * ph2 / h) * 2;
+    }
+    const uint16_t *samples = p->samples;
+    const uint8_t *tone = p->tone;
+    unsigned pw = p->width;
     unsigned dymax = uv_half ? 2 : 1;
+    unsigned count = 2 * dymax;
+    unsigned half_count = count / 2;
     for (unsigned y = 0; y < h; y += dymax) {
+        uint8_t *uv_row = uv + (size_t)(y / dymax) * stride;
         for (unsigned x = 0; x < w; x += 2) {
-            unsigned sums[3] = {0};
+            unsigned sums[3] = {0, 0, 0};
             for (unsigned dy = 0; dy < dymax; dy++) {
+                const uint16_t *row0 = samples + (size_t)sy_lut[y + dy] * pw;
+                const uint16_t *row1 = row0 + pw;
+                uint8_t *y_row = data + (size_t)(y + dy) * stride;
                 for (unsigned dx = 0; dx < 2; dx++) {
-                    uint8_t rgb[3];
-                    nikon_raw_pixels_rgb(p, x + dx, y + dy, w, h, rgb);
-                    data[(size_t)(y + dy) * stride + x + dx] =
-                        (77 * rgb[0] + 150 * rgb[1] + 29 * rgb[2] + 128) >> 8;
-                    for (unsigned c = 0; c < 3; c++) { sums[c] += rgb[c]; }
+                    unsigned sx = sx_lut[x + dx];
+                    unsigned r = tone[row0[sx]];
+                    unsigned g = tone[((unsigned)row0[sx + 1] + row1[sx] + 1) >> 1];
+                    unsigned b = tone[row1[sx + 1]];
+                    y_row[x + dx] = (77 * r + 150 * g + 29 * b + 128) >> 8;
+                    sums[0] += r; sums[1] += g; sums[2] += b;
                 }
             }
-            unsigned count = 2 * dymax;
-            int red = (sums[0] + count / 2) / count;
-            int green = (sums[1] + count / 2) / count;
-            int blue = (sums[2] + count / 2) / count;
-            uv[(size_t)(y / dymax) * stride + x] =
-                CLAMP(((-43 * red - 85 * green + 128 * blue + 128) >> 8) + 128, 0, 255);
-            uv[(size_t)(y / dymax) * stride + x + 1] =
-                CLAMP(((128 * red - 107 * green - 21 * blue + 128) >> 8) + 128, 0, 255);
+            int red = (sums[0] + half_count) / count;
+            int green = (sums[1] + half_count) / count;
+            int blue = (sums[2] + half_count) / count;
+            uv_row[x] = CLAMP(((-43 * red - 85 * green + 128 * blue + 128) >> 8) + 128, 0, 255);
+            uv_row[x + 1] = CLAMP(((128 * red - 107 * green - 21 * blue + 128) >> 8) + 128, 0, 255);
         }
     }
+    nikon_perf_raw_yuv_us += (uint64_t)(g_get_monotonic_time() - t0);
+    nikon_perf_raw_yuv_frames++;
     return data;
 }
 
@@ -99,37 +124,51 @@ static uint16_t *nikon_raw_pixels_yuv10(const NikonRawPixels *p, unsigned w,
                                        unsigned h)
 {
     if (!p || !p->tone10 || !w || !h || ((w | h) & 1) ||
-        w > 4096 || h > 4096 || (uint64_t)w * h > 16 * MiB) {
+        w > 8192 || h > 4320 || (uint64_t)w * h > 64 * MiB) {
         return NULL;
     }
+    int64_t t0 = g_get_monotonic_time();
     size_t ycount = (size_t)w * h;
-    uint16_t *data = g_new0(uint16_t, ycount + ycount / 2);
+    uint16_t *data = g_new(uint16_t, ycount + ycount / 2);
     uint16_t *uv = data + ycount;
+    g_autofree unsigned *sx_lut = g_new(unsigned, w);
+    g_autofree unsigned *sy_lut = g_new(unsigned, h);
+    unsigned pw2 = p->width / 2, ph2 = p->height / 2;
+    for (unsigned x = 0; x < w; x++) {
+        sx_lut[x] = (uint64_t)x * pw2 / w * 2;
+    }
+    for (unsigned y = 0; y < h; y++) {
+        sy_lut[y] = (uint64_t)y * ph2 / h * 2;
+    }
+    const uint16_t *samples = p->samples;
+    const uint16_t *tone10 = p->tone10;
+    unsigned pw = p->width;
     for (unsigned y = 0; y < h; y += 2) {
+        uint16_t *uv_row = uv + (size_t)(y / 2) * w;
         for (unsigned x = 0; x < w; x += 2) {
-            unsigned sums[3] = {0};
+            unsigned sums[3] = {0, 0, 0};
             for (unsigned dy = 0; dy < 2; dy++) {
+                const uint16_t *row0 = samples + (size_t)sy_lut[y + dy] * pw;
+                const uint16_t *row1 = row0 + pw;
+                uint16_t *y_row = data + (size_t)(y + dy) * w;
                 for (unsigned dx = 0; dx < 2; dx++) {
-                    unsigned sx = (uint64_t)(x + dx) * (p->width / 2) / w * 2;
-                    unsigned sy = (uint64_t)(y + dy) * (p->height / 2) / h * 2;
-                    const uint16_t *q = p->samples + (size_t)sy * p->width + sx;
-                    unsigned rgb[3] = {p->tone10[q[0]],
-                        p->tone10[((unsigned)q[1] + q[p->width] + 1) / 2],
-                        p->tone10[q[p->width + 1]]};
-                    data[(size_t)(y + dy) * w + x + dx] =
-                        (77 * rgb[0] + 150 * rgb[1] + 29 * rgb[2] + 128) >> 8;
-                    for (unsigned c = 0; c < 3; c++) { sums[c] += rgb[c]; }
+                    unsigned sx = sx_lut[x + dx];
+                    unsigned r = tone10[row0[sx]];
+                    unsigned g = tone10[((unsigned)row0[sx + 1] + row1[sx] + 1) >> 1];
+                    unsigned b = tone10[row1[sx + 1]];
+                    y_row[x + dx] = (77 * r + 150 * g + 29 * b + 128) >> 8;
+                    sums[0] += r; sums[1] += g; sums[2] += b;
                 }
             }
-            int red = (sums[0] + 2) / 4;
-            int green = (sums[1] + 2) / 4;
-            int blue = (sums[2] + 2) / 4;
-            uv[(size_t)(y / 2) * w + x] =
-                CLAMP(((-43 * red - 85 * green + 128 * blue + 128) >> 8) + 512, 0, 1023);
-            uv[(size_t)(y / 2) * w + x + 1] =
-                CLAMP(((128 * red - 107 * green - 21 * blue + 128) >> 8) + 512, 0, 1023);
+            int red = (sums[0] + 2) >> 2;
+            int green = (sums[1] + 2) >> 2;
+            int blue = (sums[2] + 2) >> 2;
+            uv_row[x] = CLAMP(((-43 * red - 85 * green + 128 * blue + 128) >> 8) + 512, 0, 1023);
+            uv_row[x + 1] = CLAMP(((128 * red - 107 * green - 21 * blue + 128) >> 8) + 512, 0, 1023);
         }
     }
+    nikon_perf_raw_yuv_us += (uint64_t)(g_get_monotonic_time() - t0);
+    nikon_perf_raw_yuv_frames++;
     return data;
 }
 

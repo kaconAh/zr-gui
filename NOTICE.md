@@ -1,35 +1,16 @@
-# Research and rights notice
+# Rights and licenses
 
-WonderLantern develops this independent emulator for research and learning.
-Nikon has not sponsored, endorsed or supplied this project. Nikon and Z9
-identify the interoperability target; their owners retain their rights.
+This is an independent project for research and learning. Nikon and RED have not sponsored, endorsed or supplied it. Product names identify what the software works with and belong to their owners.
 
-We respect Nikon's rights and do not publish its private code. This repository
-distributes original emulator/tool source and the accompanying open-source
-license notices. Users provide their own compatible local firmware. A source
-license here does not grant rights to Nikon firmware or other third-party
-material. Firmware-derived local files are excluded from publication.
+The repository contains no camera firmware, no data copied from a camera or its firmware, no keys, no firmware update and no tool to decrypt or install firmware. Users supply their own files. The licenses below do not give any rights to them.
 
-No camera updater, flashing tool, USB memory access or physical-device payload
-is included. The model is incomplete and its synthetic inputs must not be
-mistaken for recovered factory data or a hardware specification.
+The screenshots in `docs/images` show the user interface of the camera firmware. Its design belongs to Nikon.
 
-The overlay/tools use GPL-2.0-or-later. QEMU retains its upstream licensing;
-see COPYING and LICENSES/QEMU-LICENSE.txt. No proprietary firmware is relicensed
-under the source license.
-
-The lossless14 functional encoder retains Copyright (C) 2026 RdWing and GPL-2.0-or-later, adapted from RdWing/z8-qemu. Public x265/x264 encode diagnostic data and are not Nikon/RED implementations. No RED, Resolve, CEVA or NeuPro SDK or private code is included.
-
-## Public HE inverse and authored forward codec
-
-`qemu/nikon-he-public/` retains the copyright of its public LibRaw authors,
-including Dmitri Sotnikov. It is pinned to commit
-`499bfd4cbf802c2fb5eac4c9a6f53bbeb776cad1` from the public LibRaw PR826 work.
-The upstream files offer LGPL2.1 or CDDL1.0; this integration selects
-**LGPL version 2.1**. Complete license texts, baseline/source hashes, dated
-modification notices and reproducible patches are included. The functional
-forward encoder and C API bridge are authored GPL-2.0-or-later code. The
-bridge uses a public integer transfer rather than the unused approximate
-breakpoint-table endpoint path. No installed RED decoder, camera microcode,
-firmware, SDK or source image is linked or distributed. Compatibility does
-not imply Nikon/RED endorsement or original algorithm equivalence.
+| Part | Origin | License |
+| --- | --- | --- |
+| `qemu/` overlay, `tools/build*.py`, exFAT readers in `tools/` | [WonderLantern/zr-qemu](https://github.com/WonderLantern/zr-qemu), changed for C2.00 | GPL-2.0-or-later |
+| `zrui/` | port of the idea, window layout and control socket of [WonderLantern/z63ui](https://github.com/WonderLantern/z63-qemu/tree/main/z63ui). The server, page, style sheet and macOS window were written for this project. | GPL-2.0-or-later |
+| Lossless 14-bit encoder in `qemu/nikon-expeed-lossless.h` and `qemu/nikon-z9-lab.c` | Copyright (C) 2026 RdWing, from RdWing/z8-qemu | GPL-2.0-or-later |
+| `qemu/nikon-he-public/` | LibRaw authors including Dmitri Sotnikov, LibRaw pull request 826, commit `499bfd4c`. Changes are in the two `public-he-*.patch` files. | LGPL-2.1 (chosen from LGPL-2.1 or CDDL-1.0) |
+| QEMU 10.2.4 | downloaded by the build | GPL-2.0, see `LICENSES/QEMU-LICENSE.txt` |
+| x264, x265, libjpeg, glib, pixman | installed by the user | their own |

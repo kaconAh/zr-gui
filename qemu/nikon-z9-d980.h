@@ -18,7 +18,11 @@ static bool primary_d980_description(NikonZ9State *s, const uint32_t *c,
         (uint64_t)*width * *height > NIKON_RAW_MAX_SAMPLES ||
         *stride != ((((*width * bits + 7) / 8) + 31) & ~31u) ||
         (uint64_t)*stride * *height > 128 * MiB ||
-        c[3] || c[5] != 1 || c[6] != 1 || c[8] != 1 || c[9] || c[10] || c[11] ||
+        /* c[10]=3 with mode2: the live 12-bit RAW stream into RAM rows that
+         * R3D uses after a zoom-rocker live-view restart (mode1/c[10]=3 with
+         * internal 0xe0000000 rows is the regular video RAW transport). */
+        c[3] || c[5] != 1 || c[6] != 1 || c[8] != 1 || c[9] ||
+        (c[10] && !(c[10] == 3 && c[0] == 2)) || c[11] ||
         bank > 1 || slot > 3) {
         return false;
     }
@@ -233,8 +237,10 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
     Ex7SensorFrame *sensor_slot=s->sensor_pool_model ? sensor_pool_reserve(s,physical,(uint64_t)pitch*h) : NULL;
     if (s->sensor_pool_model && !sensor_slot) { return false; }
     temporal_raw_source_tick(s);
+    zr_scene_tick(s);
     if (!s->primary_d980_cache ||
         (s->raw_temporal_input_model && s->primary_d980_cache_input_frame!=s->raw_temporal_input_frames) ||
+        s->primary_d980_cache_scene_epoch!=s->zr_scene.epoch ||
         w != s->primary_d980_cache_width ||
         h != s->primary_d980_cache_height || pitch != s->primary_d980_cache_stride || s->primary_d980_latched[0] != s->primary_d980_cache_format) {
         g_free(s->primary_d980_cache);
@@ -242,6 +248,7 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
             primary_d980_pack14(s->raw_pixels, w, h, pitch) :
             primary_d980_pack12(s->raw_pixels, w, h, pitch);
         s->primary_d980_cache_input_frame = s->raw_temporal_input_frames;
+        s->primary_d980_cache_scene_epoch = s->zr_scene.epoch;
         s->primary_d980_cache_width = w;
         s->primary_d980_cache_height = h;
         s->primary_d980_cache_stride = pitch;
@@ -329,13 +336,151 @@ static void primary_d980_single_cancel(NikonZ9State *s)
     s->primary_d980_prepared = false;
     s->primary_d980_single_cancelled += s->primary_d980_single_armed;
     s->primary_d980_single_armed = false;
+    s->zr_photo_single_delayed = false;
+    if (s->primary_d980_zoom_streaming) {
+        for (unsigned bank = 0; bank < 2; bank++) {
+            if (s->engine153_waiting[bank]) {
+                s->engine153_waiting[bank] = false; s->engine153_wait_failed[bank] = false;
+                s->engine153_wait_cancels[bank]++;
+                s->engine153_config[bank][1] = 0;
+            }
+        }
+    }
+    if (s->primary_d980_zoom_streaming && s->engine1543_zoom_owned) {
+        s->engine1543_active[1] = s->engine1543_held[1] = false;
+        s->engine1543_zoom_owned = false;
+    }
+    s->primary_d980_zoom_streaming = false;
     if (s->primary_d980_single_timer) { timer_del(s->primary_d980_single_timer); }
+}
+
+/* R3D zoom live view: lever -> LV mode3, RAW START 4051 with d980 mode2
+ * (12 bit) and c[10]=3 into four RAM rows. Firmware queues engine153 on
+ * the following rows right after the first frame, so the source keeps
+ * filling rows round-robin until the direct stop 4056. One frame per 33 ms
+ * and the absence of per-frame notifications are functional assumptions. */
+static bool primary_d980_zoom_live(NikonZ9State *s)
+{
+    return !s->r3d_zoom_live_disable && s->primary_d980_single_model &&
+        s->primary_d980_latched[0] == 2 && s->primary_d980_latched[10] == 3 &&
+        !video_raw_descriptor(s);
+}
+
+/* The zoom consumers (153/151 jobs) walk FIVE rows: the four latched
+ * slots and a fifth one continuing their constant spacing (observed
+ * 0x8b0171c00 after 0x8ade4e600). Hypothesis from firmware order only. */
+static bool primary_d980_zoom_extra_row(NikonZ9State *s, uint64_t *encoded)
+{
+    const uint32_t *c = s->primary_d980_latched;
+    unsigned bank = c[7];
+    uint64_t row[4];
+    if (bank > 1) { return false; }
+    for (unsigned k = 0; k < 4; k++) {
+        unsigned word = 12 + bank * 8 + k * 2;
+        row[k] = c[word] | ((uint64_t)c[word + 1] << 32);
+        if (!row[k]) { return false; }
+    }
+    uint64_t step = row[1] - row[0];
+    if (row[1] <= row[0] || row[2] - row[1] != step || row[3] - row[2] != step) { return false; }
+    *encoded = row[3] + step;
+    return true;
+}
+
+static bool primary_d980_zoom_write_extra(NikonZ9State *s)
+{
+    unsigned w, h, pitch;
+    uint64_t encoded, physical, slot0;
+    if (!primary_d980_zoom_extra_row(s, &encoded) ||
+        !primary_d980_description(s, s->primary_d980_latched, 0, &w, &h, &pitch, &slot0, &physical) ||
+        !s->primary_d980_cache || w != s->primary_d980_cache_width ||
+        h != s->primary_d980_cache_height || pitch != s->primary_d980_cache_stride ||
+        s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
+        (s->engine_150c_init[0x18 / 4] & 0x4000) ||
+        !raw_pipeline_address(s, encoded, (uint64_t)pitch * h, &physical)) { return false; }
+    size_t bytes = (size_t)pitch * h;
+    if (address_space_write(&address_space_memory, physical, MEMTXATTRS_UNSPECIFIED,
+                            s->primary_d980_cache, bytes) != MEMTX_OK) { return false; }
+    s->primary_d980_frames++;
+    s->primary_d980_bytes += bytes;
+    s->primary_d980_last_encoded = encoded;
+    s->primary_d980_last_physical = physical;
+    engine153_deferred_try(s);
+    s->primary_d980_pending = 0x4000000;
+    engine150c_stop_irq_update(s);
+    return true;
+}
+
+static void primary_d980_zoom_mark(NikonZ9State *s)
+{
+    for (unsigned k = 0; k < s->primary_d980_zoom_rows_n; k++) {
+        if (s->primary_d980_zoom_rows[k] == s->primary_d980_last_physical) { return; }
+    }
+    if (s->primary_d980_zoom_rows_n < ARRAY_SIZE(s->primary_d980_zoom_rows)) {
+        s->primary_d980_zoom_rows[s->primary_d980_zoom_rows_n++] = s->primary_d980_last_physical;
+    }
+}
+
+static bool primary_d980_zoom_row_written(NikonZ9State *s, uint64_t physical)
+{
+    if (!s->primary_d980_zoom_streaming) { return false; }
+    for (unsigned k = 0; k < s->primary_d980_zoom_rows_n; k++) {
+        if (s->primary_d980_zoom_rows[k] == physical) { return true; }
+    }
+    return false;
+}
+
+static void primary_d980_zoom_tick(NikonZ9State *s)
+{
+    if (!primary_d980_zoom_live(s) || s->primary_reset_stage ||
+        !(s->engine150c_active & 0x4000) || (s->engine_150c_init[0x18 / 4] & 0x4000) ||
+        (s->engine150c_stop_requested & 0x4000)) {
+        s->primary_d980_zoom_streaming = false;
+        /* The stream is over: consumer jobs queued on rows it would have
+         * filled can never complete; drop them so the next view starts clean. */
+        for (unsigned bank = 0; bank < 2; bank++) {
+            if (s->engine153_waiting[bank]) {
+                s->engine153_waiting[bank] = false; s->engine153_wait_failed[bank] = false;
+                s->engine153_wait_cancels[bank]++;
+                s->engine153_config[bank][1] = 0;
+            }
+        }
+        engine151_capture_wait_cancel(s, 0);
+        /* Release the zoom-owned IMPRSZ C1 so the live view's own video
+         * header START is admitted again (functional, no completion). */
+        if (s->engine1543_zoom_owned) {
+            s->engine1543_active[1] = s->engine1543_held[1] = false;
+            s->engine1543_zoom_owned = false;
+        }
+        return;
+    }
+    /* The previous row's group1 bit26 is not acknowledged in this view;
+     * it is a level that stays latched, so it does not gate the stream. */
+    uint32_t held = s->primary_d980_pending;
+    s->primary_d980_pending = 0;
+    uint64_t extra;
+    bool five = primary_d980_zoom_extra_row(s, &extra);
+    unsigned index = s->primary_d980_zoom_index % (five ? 5 : 4);
+    if (index < 4) { s->primary_d980_slot = index; }
+    if (index < 4 ? primary_d980_receive(s, true) : primary_d980_zoom_write_extra(s)) {
+        s->primary_d980_zoom_index = (index + 1) % (five ? 5 : 4);
+        primary_d980_zoom_mark(s);
+        s->primary_d980_zoom_frames++;
+        primary_d980_input_trace(s, "zoom-dma", 0, 0);
+    } else {
+        s->primary_d980_pending = held;
+        s->primary_d980_zoom_blocked++;
+    }
+    timer_mod(s->primary_d980_single_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
 }
 
 static void primary_d980_single_tick(void *opaque)
 {
     NikonZ9State *s = opaque;
-    if (!s->primary_d980_single_armed) { return; }
+    if (!s->primary_d980_single_armed) {
+        if (s->primary_d980_zoom_streaming) { primary_d980_zoom_tick(s); }
+        return;
+    }
     if (s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
         (s->event_timing_active && !s->primary_d980_live_single_model) ||
         ++s->primary_d980_single_attempts > 64) {
@@ -359,7 +504,16 @@ static void primary_d980_single_tick(void *opaque)
      * descriptor, hold, maturity, RAM owners and cancellation still apply. */
     bool external = s->primary_d980_live_single_model && s->sensor_pool_model &&
                     !s->sensor_manual_acquisition_model && s->sensor_request_pending;
-    if ((strobed || clocked || external) && primary_d980_receive(s, true)) {
+    /* P11 (zr-photo-capture-model): a still 401e START armed after the
+     * firmware already stopped the preview clock and cleared source bitmap
+     * 0x200 (2nd+ capture of a boot; front preparation 2->3 absent) has
+     * neither the 0x201 strobe nor a running clock. The still exposure
+     * itself is the input: deliver the one frame after the functional delay. */
+    bool photo = s->zr_photo_capture_model && s->zr_photo_single_delayed &&
+                 !strobed && !clocked && !external;
+    if ((strobed || clocked || external || photo) && primary_d980_receive(s, true)) {
+        if (photo) { s->zr_photo_stopped_clock_frames++; }
+        s->zr_photo_single_delayed = false;
         if (!s->sensor_pool_model || s->primary_d980_single_armed) {
         s->primary_d980_single_armed = false;
         s->primary_d980_single_epoch = s->primary_d980_input_epoch;
@@ -374,6 +528,17 @@ static void primary_d980_single_tick(void *opaque)
          * ISR/W1C and deferred drain still own its delivery/retirement.
          * Diagnostic bit2 remains an independent cycle-clock input. */
         if (s->primary_reset_queued_start_model) { engine150c_bit6_pulse(s); }
+        if (primary_d980_zoom_live(s) && !s->sensor_pool_model) {
+            s->primary_d980_zoom_streaming = true;
+            s->primary_d980_zoom_sessions++;
+            fprintf(stderr, "Z9_D980_ZOOM_START sessions=%" PRIu64 "; R3D zoom live stream\n", s->primary_d980_zoom_sessions);
+            /* receive() already advanced the slot after the first row. */
+            s->primary_d980_zoom_index = s->primary_d980_slot;
+            s->primary_d980_zoom_rows_n = 0;
+            primary_d980_zoom_mark(s);
+            timer_mod(s->primary_d980_single_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+        }
         }
         return;
     }
@@ -385,10 +550,25 @@ static void primary_d980_single_arm(NikonZ9State *s)
 {
     s->primary_d980_single_armed = true;
     s->primary_d980_single_attempts = 0;
+    s->zr_photo_single_delayed = false;
     s->primary_d980_single_requests++;
     primary_d980_input_trace(s, "arm", 0, 0);
+    int64_t delay = 33333333;
+    /* P11 ZR PHOTO (zr-photo-capture-model): the still frame 401e arrived
+     * 33 ms after START, so the original capture run (0x40eb9adc, code
+     * 0x422e0001) finished before the shooting sequence's own completion
+     * bits 4/0x10 (0x41178de4, ~1 s later). CAPSVC (0x4116f1e4) then saw
+     * state 0xd instead of 0xe, never sent event 9 and the live view never
+     * restarted. C1.11 harness order: bits 4/0x10 -> state 0xe -> RAW end ->
+     * event 9 -> LV restart. Model a functional exposure/readout period. */
+    if (s->zr_photo_capture_model && !video_raw_descriptor(s) &&
+        (s->engine150c_active & 0x401e) == 0x401e && !(s->engine150c_active & 0x41)) {
+        delay = (int64_t)(s->zr_photo_capture_delay_ms ? s->zr_photo_capture_delay_ms : 1500) * 1000000;
+        s->zr_photo_delayed_frames++;
+        s->zr_photo_single_delayed = true;
+    }
     timer_mod(s->primary_d980_single_timer,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
 }
 
 static void primary_d980_single_mode(NikonZ9State *s, unsigned channel,

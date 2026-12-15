@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Opt-in exact ARM generic timer frequency scaling (ZR_EXACT_CNTFRQ=1).
+# Eliminates the +1.626% drift caused by integer truncation of
+# NANOSECONDS_PER_SECOND / 24000000 = 41 ns (24.39 MHz instead of 24.00 MHz).
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1196,6 +1196,7 @@ void arm_gt_sel2timer_cb(void *opaque);
+ void arm_gt_sel2vtimer_cb(void *opaque);
+ 
+ unsigned int gt_cntfrq_period_ns(ARMCPU *cpu);
++bool gt_exact_cntfrq_enabled(void);
+ void gt_rme_post_el_change(ARMCPU *cpu, void *opaque);
+ 
+ #define ARM_AFF0_SHIFT 0
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -1335,10 +1335,23 @@ static void gt_update_irq(ARMCPU *cpu, int timeridx);
+     }
+ }
+ 
++bool gt_exact_cntfrq_enabled(void)
++{
++    static int cached = -1;
++    if (cached < 0) {
++        const char *e = getenv("ZR_EXACT_CNTFRQ");
++        cached = (e && e[0] == '1') ? 1 : 0;
++    }
++    return cached != 0;
++}
++
+ uint64_t gt_get_countervalue(CPUARMState *env)
+ {
+     ARMCPU *cpu = env_archcpu(env);
+ 
++    if (gt_exact_cntfrq_enabled() && cpu->gt_cntfrq_hz) {
++        return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), cpu->gt_cntfrq_hz, NANOSECONDS_PER_SECOND);
++    }
+     return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / gt_cntfrq_period_ns(cpu);
+ }
+ 
+@@ -1509,7 +1522,17 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
+          * set the timer for as far in the future as possible. When the
+          * timer expires we will reset the timer for any remaining period.
+          */
+-        if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
++        if (gt_exact_cntfrq_enabled() && cpu->gt_cntfrq_hz) {
++            if (nexttick > muldiv64(INT64_MAX, cpu->gt_cntfrq_hz, NANOSECONDS_PER_SECOND)) {
++                timer_mod_ns(cpu->gt_timer[timeridx], INT64_MAX);
++            } else {
++                int64_t ns = muldiv64(nexttick, NANOSECONDS_PER_SECOND, cpu->gt_cntfrq_hz);
++                if (muldiv64(ns, cpu->gt_cntfrq_hz, NANOSECONDS_PER_SECOND) < nexttick) {
++                    ns++;
++                }
++                timer_mod_ns(cpu->gt_timer[timeridx], ns);
++            }
++        } else if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+             timer_mod_ns(cpu->gt_timer[timeridx], INT64_MAX);
+         } else {
+             timer_mod(cpu->gt_timer[timeridx], nexttick);
+@@ -2294,6 +2317,9 @@ static uint64_t gt_virt_cnt_read(CPUARMState *env, const ARMCPRegInfo *ri)
+      * can't call gt_get_countervalue(env), instead we directly
+      * call the lower level functions.
+      */
++    if (gt_exact_cntfrq_enabled() && cpu->gt_cntfrq_hz) {
++        return muldiv64(cpu_get_clock(), cpu->gt_cntfrq_hz, NANOSECONDS_PER_SECOND);
++    }
+     return cpu_get_clock() / gt_cntfrq_period_ns(cpu);
+ }
+ 
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -455,7 +455,17 @@ void HELPER(wfit)(CPUARMState *env, uint64_t timeout)
+     if (uadd64_overflow(timeout, offset, &nexttick)) {
+         nexttick = UINT64_MAX;
+     }
+-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
++    if (gt_exact_cntfrq_enabled() && cpu->gt_cntfrq_hz) {
++        if (nexttick > muldiv64(INT64_MAX, cpu->gt_cntfrq_hz, NANOSECONDS_PER_SECOND)) {
++            timer_mod_ns(cpu->wfxt_timer, INT64_MAX);
++        } else {
++            int64_t ns = muldiv64(nexttick, NANOSECONDS_PER_SECOND, cpu->gt_cntfrq_hz);
++            if (muldiv64(ns, cpu->gt_cntfrq_hz, NANOSECONDS_PER_SECOND) < nexttick) {
++                ns++;
++            }
++            timer_mod_ns(cpu->wfxt_timer, ns);
++        }
++    } else if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+         /*
+          * If the timeout is too long for the signed 64-bit range
+          * of a QEMUTimer, let it expire early.
