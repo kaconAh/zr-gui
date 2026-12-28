@@ -157,6 +157,13 @@ static uint64_t nikon_perf_video_raw_pack_us;
 static uint64_t nikon_perf_he_encode_us;
 static uint64_t nikon_perf_he_decode_us;
 
+/* Expensive reference mode. A static sensor frame normally needs one encode
+ * irrespective of how many independent RAM transactions the receiver posts. */
+static bool video_raw_codec_cache_enabled(void)
+{
+    return g_strcmp0(g_getenv("ZR_RAW_CACHE"), "0") != 0;
+}
+
 /* Decode only the complete actual receiver RAM. Host-source compression
  * caches are deliberately inaccessible here. Caller still validates the
  * descriptor, RAM lease, epoch, active request and pending IRQ ownership. */
@@ -167,21 +174,20 @@ static bool video_raw_he_pixels(NikonZ9State *s,uint64_t source,
     uint8_t *packet=g_malloc(capacity);
     if (address_space_read(&address_space_memory,source,MEMTXATTRS_UNSPECIFIED,
                            packet,capacity)!=MEMTX_OK) { g_free(packet);return false; }
-    if (s->video_raw_pixels && s->video_raw_decoded_packet &&
+    if (video_raw_codec_cache_enabled() && s->video_raw_pixels && s->video_raw_decoded_packet &&
         s->video_raw_pixels->width==w && s->video_raw_pixels->height==h &&
         s->video_raw_decoded_packet_bytes==capacity &&
         !memcmp(packet,s->video_raw_decoded_packet,capacity)) {
         s->video_raw_decode_cache_hits++;g_free(packet);return true;
     }
-    uint16_t *samples=g_malloc((uint64_t)w*h*2);
+    NikonRawPixels *pixels=nikon_raw_pixels_alloc(w,h,0,16383);
+    if (!pixels) { g_free(packet);return false; }
     int64_t t_dec0 = g_get_monotonic_time();
-    bool dec_ok = wl_he_decode14(packet,capacity,w,h,samples,(uint64_t)w*h);
+    bool dec_ok = wl_he_decode14(packet,capacity,w,h,pixels->samples,(uint64_t)w*h);
     nikon_perf_he_decode_us += (uint64_t)(g_get_monotonic_time() - t_dec0);
     if (!dec_ok) {
-        g_free(samples);g_free(packet);return false;
+        nikon_raw_pixels_free(pixels);g_free(packet);return false;
     }
-    NikonRawPixels *pixels=nikon_raw_pixels_new((uint8_t *)samples,w,h,0,16383);g_free(samples);
-    if (!pixels) { g_free(packet);return false; }
     nikon_raw_pixels_free(s->video_raw_pixels);s->video_raw_pixels=pixels;
     g_free(s->video_raw_decoded_packet);s->video_raw_decoded_packet=packet;
     s->video_raw_decoded_packet_bytes=capacity;s->video_raw_decompressions++;
@@ -237,7 +243,7 @@ static bool video_raw_decode(NikonZ9State *s)
      * reuse its pixels; the encoder's host-source cache is never consulted.
      * Epoch, address, geometry, format and ownership checks above still run
      * on every frame. CRC equality alone is not content identity. */
-    if (s->video_raw_pixels && s->video_raw_decoded_packet &&
+    if (video_raw_codec_cache_enabled() && s->video_raw_pixels && s->video_raw_decoded_packet &&
         s->video_raw_pixels_crc==crc && s->video_raw_pixels->width==w &&
         s->video_raw_pixels->height==h && s->video_raw_decoded_packet_bytes==packed &&
         memcmp(packet,s->video_raw_decoded_packet,packed)==0) {
@@ -247,18 +253,17 @@ static bool video_raw_decode(NikonZ9State *s)
         bool ok=uncompress(raw,&actual,packet,packed)==Z_OK && actual==bytes &&
             crc32(0,raw,bytes)==crc;
         if (!ok) { g_free(raw);g_free(packet);goto invalid; }
-        uint8_t *samples=g_malloc((uint64_t)w*h*2);
+        NikonRawPixels *pixels=nikon_raw_pixels_alloc(w,h,0,16383);
+        if (!pixels) { g_free(raw);g_free(packet);goto invalid; }
         for (unsigned y=0;y<h;y++) {
             for (unsigned x=0;x<w;x++) {
                 unsigned at=x*14/8,shift=(x*14)&7;
                 uint32_t value=raw[(uint64_t)y*pitch+at] | ((uint32_t)raw[(uint64_t)y*pitch+at+1]<<8);
                 if (shift>2) { value|=(uint32_t)raw[(uint64_t)y*pitch+at+2]<<16; }
-                stw_le_p(samples+((uint64_t)y*w+x)*2,(value>>shift)&0x3fff);
+                pixels->samples[(size_t)y*w+x]=(value>>shift)&0x3fff;
             }
         }
-        NikonRawPixels *pixels=nikon_raw_pixels_new(samples,w,h,0,16383);g_free(samples);
         g_free(raw);
-        if (!pixels) { g_free(packet);goto invalid; }
         nikon_raw_pixels_free(s->video_raw_pixels);s->video_raw_pixels=pixels;
         s->video_raw_pixels_crc=crc;
         g_free(s->video_raw_decoded_packet);s->video_raw_decoded_packet=packet;
@@ -280,32 +285,30 @@ invalid:
 /* Functional even-phase ROI on the declared sensor frame. Sampling uses
  * full-frame coordinates before cropping; resizing directly to the ROI
  * would change every pixel's field of view. Physical ISP math is unverified. */
-static uint8_t *video_raw_pack_window(const NikonRawPixels *p,
-                                    unsigned source_w, unsigned source_h,
-                                    unsigned left, unsigned top,
-                                    unsigned width, unsigned height,
-                                    unsigned pitch, uint32_t gain_q16,
-                                    uint64_t *sum14, uint64_t *clipped)
+typedef struct VideoRawPack {
+    uint8_t *raw;
+    const unsigned *sx_lut;
+    const uint16_t *samples;
+    unsigned pw, white, width, pitch, top, roi_y, rh2, sh2;
+    uint32_t gain_q16, *clip;       /* per row, so that the rows do not share a word */
+    uint64_t *sum;
+} VideoRawPack;
+
+static void video_raw_pack_rows(void *opaque, unsigned begin, unsigned end)
 {
-    int64_t t0 = g_get_monotonic_time();
-    uint8_t *raw = g_malloc0((size_t)pitch * height);
-    g_autofree unsigned *sx_lut = g_new(unsigned, width);
-    unsigned pw2 = p->width / 2, ph2 = p->height / 2;
-    unsigned sw2 = source_w / 2, sh2 = source_h / 2;
-    for (unsigned x = 0; x < width; x++) {
-        unsigned fx = x + left;
-        sx_lut[x] = (uint64_t)(fx / 2) * pw2 / sw2 * 2 + (fx & 1);
-    }
+    const VideoRawPack *c = opaque;
+    const unsigned *sx_lut = c->sx_lut;
+    unsigned width = c->width, pwhite = c->white;
+    uint32_t gain_q16 = c->gain_q16;
     bool apply_gain = gain_q16 && gain_q16 != 65536;
-    bool direct14 = (p->white == 16383);
-    const uint16_t *samples = p->samples;
-    unsigned pw = p->width, pwhite = p->white;
-    uint64_t sum = 0, clip = 0;
-    for (unsigned y = 0; y < height; y++) {
-        unsigned fy = y + top;
-        unsigned sy = (uint64_t)(fy / 2) * ph2 / sh2 * 2 + (fy & 1);
-        const uint16_t *srow = samples + (size_t)sy * pw;
-        uint8_t *drow = raw + (size_t)y * pitch;
+    bool direct14 = (pwhite == 16383);
+    for (unsigned y = begin; y < end; y++) {
+        uint64_t sum = 0;
+        uint32_t clip = 0;
+        unsigned fy = y + c->top;
+        unsigned sy = c->roi_y + (uint64_t)(fy / 2) * c->rh2 / c->sh2 * 2 + (fy & 1);
+        const uint16_t *srow = c->samples + (size_t)sy * c->pw;
+        uint8_t *drow = c->raw + (size_t)y * c->pitch;
         for (unsigned x = 0; x < width; x += 4) {
             unsigned count = MIN(4, width - x);
             uint64_t packed = 0;
@@ -326,7 +329,36 @@ static uint8_t *video_raw_pack_window(const NikonRawPixels *p,
                 dst[byte] = (uint8_t)(packed >> (byte * 8));
             }
         }
+        c->sum[y] = sum;
+        c->clip[y] = clip;
     }
+}
+
+static uint8_t *video_raw_pack_window(const NikonRawPixels *p,
+                                    unsigned source_w, unsigned source_h,
+                                    unsigned left, unsigned top,
+                                    unsigned width, unsigned height,
+                                    unsigned pitch, uint32_t gain_q16,
+                                    uint64_t *sum14, uint64_t *clipped)
+{
+    int64_t t0 = g_get_monotonic_time();
+    uint8_t *raw = g_malloc0((size_t)pitch * height);
+    g_autofree unsigned *sx_lut = g_new(unsigned, width);
+    unsigned roi_x = 0, roi_y = 0, roi_w = p->width, roi_h = p->height;
+    nikon_raw_aspect_roi(p, source_w, source_h, &roi_x, &roi_y, &roi_w, &roi_h);
+    unsigned rw2 = roi_w / 2, rh2 = roi_h / 2;
+    unsigned sw2 = source_w / 2, sh2 = source_h / 2;
+    for (unsigned x = 0; x < width; x++) {
+        unsigned fx = x + left;
+        sx_lut[x] = roi_x + (uint64_t)(fx / 2) * rw2 / sw2 * 2 + (fx & 1);
+    }
+    VideoRawPack pack = {.raw = raw, .sx_lut = sx_lut, .samples = p->samples, .pw = p->width, .white = p->white,
+        .width = width, .pitch = pitch, .top = top, .roi_y = roi_y, .rh2 = rh2, .sh2 = sh2, .gain_q16 = gain_q16,
+        .sum = g_new0(uint64_t, height), .clip = g_new0(uint32_t, height)};
+    nikon_rows_run(video_raw_pack_rows, &pack, height, 64);
+    uint64_t sum = 0, clip = 0;
+    for (unsigned y = 0; y < height; y++) { sum += pack.sum[y]; clip += pack.clip[y]; }
+    g_free(pack.sum); g_free(pack.clip);
     if (sum14) { *sum14 = sum; }
     if (clipped) { *clipped = clip; }
     nikon_perf_video_raw_pack_us += (uint64_t)(g_get_monotonic_time() - t0);
@@ -380,8 +412,8 @@ static unsigned video_raw_packet_destination(NikonZ9State *s,uint64_t address,un
 static void video_raw_packet_overwrite(NikonZ9State *s,uint64_t address,unsigned capacity)
 {
     /* A fully posted next descriptor bank authorizes a new producer write.
-     * Retire old metadata only when its actual RAM is overwritten. This is
-     * explicit software repost, not a decoder completion or consumer ACK.
+     * A failed DMA can already have overwritten part of its destination.
+     * Retire overlapping leases before the transfer, even on failure.
      * Disjoint older RAM remains readable and independently owned. */
     for (unsigned slot=0;slot<video_raw_packet_slots(s);slot++) {
         if ((*video_raw_packet_at(s,slot)).owned &&
@@ -390,6 +422,29 @@ static void video_raw_packet_overwrite(NikonZ9State *s,uint64_t address,unsigned
             (*video_raw_packet_at(s,slot)).owned=false;s->video_raw_reposted_packets++;
         }
     }
+}
+
+/* Primary movie route only: an input delivered now would be refused because the
+ * previous one still occupies the receiver, the decoder or the ISP. Same tests as
+ * video_raw_receive below; a source which is stopping is never held. */
+static bool video_raw_primary_route(NikonZ9State *s)
+{
+    return !(!s->video_raw_transport_model || !video_raw_descriptor(s) ||
+        !s->engine151_video_stream_model || !s->engine151_active[0] ||
+        (s->engine151_latched[0][0x200/4]&~0x10000u)!=1 ||
+        s->primary_reset_stage || (s->engine150c_stop_requested&0x4000) ||
+        !(s->engine150c_active&0x4000) || (s->engine_150c_init[0x18/4]&0x4000) ||
+        !s->engine152c_stream_requested || s->engine152c_stream_stopping ||
+        !s->engine1530_active || s->engine1530_config[0x404/4]);
+}
+static bool video_raw_primary_in_flight(NikonZ9State *s)
+{
+    if (!video_raw_primary_route(s)) { return false; }
+    return s->video_raw_frame_ready || s->engine152c_stream_pending ||
+        s->primary_d980_pending ||
+        (s->video_raw_packet_owned && (!s->video_raw_packet_ring_model ||
+         !s->video_raw_receiver_banks_model || video_raw_has_decoder_packet(s))) ||
+        !video_raw_receiver_bank_ready(s);
 }
 
 static bool video_raw_receive(NikonZ9State *s)
@@ -441,6 +496,7 @@ static bool video_raw_receive(NikonZ9State *s)
         if (s->engine152c_stream_requested && video_secondary_sensor_route(s) &&
             (s->video_secondary_sensor_ready ||
              (s->video_raw_packet_owned &&
+              s->video_secondary_stop_epoch < s->video_raw_epoch &&
               s->video_secondary_parallel_epoch<s->video_raw_epoch))) { return false; }
         uint64_t destination=s->engine152c_stream_outputs[row];
         uint32_t span=s->engine152c_stream_capacity;
@@ -455,12 +511,13 @@ static bool video_raw_receive(NikonZ9State *s)
     uint32_t capacity=s->engine152c_stream_capacity;
     uint64_t output=s->engine152c_stream_outputs[row];
     if (w!=s->engine152c_stream_width || h!=s->engine152c_stream_height ||
-        capacity<64 || !dma_ram_range(s,output,capacity)) { s->video_raw_encode_rejects++;return false; }
+        capacity<64 || (s->video_raw_he_codec_model && (capacity<256 || capacity>32*MiB)) ||
+        !dma_ram_range(s,output,capacity)) { s->video_raw_encode_rejects++;return false; }
     unsigned packet_slot=s->video_raw_receiver_banks_model ? video_raw_packet_destination(s,output,capacity) : row;
     if (packet_slot>=video_raw_packet_slots(s)) { s->video_raw_ring_full_waits++;return false; }
     size_t bytes=(size_t)pitch*h;
     zr_scene_tick(s);
-    if (!s->video_raw_compressed ||
+    if (!video_raw_codec_cache_enabled() || !s->video_raw_compressed ||
         (s->raw_temporal_input_model && s->video_raw_cache_input_frame!=s->raw_temporal_input_frames) ||
         s->video_raw_cache_scene_epoch!=s->zr_scene.epoch ||
         s->video_raw_cache_gain_epoch!=s->zr_sensor_gain_epoch ||
@@ -481,7 +538,10 @@ static bool video_raw_receive(NikonZ9State *s)
             (wl_he_encode14(raw,bytes,w,h,pitch,compressed,capacity) ? Z_OK : Z_DATA_ERROR) :
             compress2(compressed,&amount,raw,bytes,3);
         nikon_perf_he_encode_us += (uint64_t)(g_get_monotonic_time() - t_enc0);
-        uint32_t checksum=crc32(0,raw,bytes);g_free(raw);
+        /* Only the lossless WLVR header carries this checksum. The HE output
+         * contains the whole wire image and has no external CRC field. */
+        uint32_t checksum=s->video_raw_he_codec_model ? 0 : crc32(0,raw,bytes);
+        g_free(raw);
         if (result!=Z_OK || amount>capacity-(s->video_raw_he_codec_model ? 0 : 64)) { g_free(compressed);s->video_raw_encode_rejects++;return false; }
         g_free(s->video_raw_compressed);s->video_raw_compressed=compressed;
         s->video_raw_compressed_bytes=amount;s->video_raw_crc=checksum;
@@ -491,12 +551,17 @@ static bool video_raw_receive(NikonZ9State *s)
         s->video_raw_width=w;s->video_raw_height=h;s->video_raw_pitch=pitch;
         s->video_raw_source_width=source_w;s->video_raw_source_height=source_h;
         s->video_raw_crop_x=left;s->video_raw_crop_y=top;
+        s->video_raw_compressions++;
+    } else {
+        s->video_raw_encode_cache_hits++;
     }
     if (s->video_raw_compressed_bytes>capacity-(s->video_raw_he_codec_model ? 0 : 64)) { s->video_raw_encode_rejects++;return false; }
-    uint8_t *packet=g_malloc0(capacity);
-    if (s->video_raw_he_codec_model) {
-        memcpy(packet,s->video_raw_compressed,capacity);
-    } else {
+    /* HE is already exactly capacity bytes. address_space_write consumes the
+     * input synchronously. A repeated picture still writes the entire guest
+     * region, even when the guest changed a byte at the same address. */
+    uint8_t *packet=s->video_raw_compressed;
+    if (!s->video_raw_he_codec_model) {
+        packet=g_malloc0(capacity);
         memcpy(packet,"WLVR0001",8);stl_le_p(packet+8,64);stl_le_p(packet+12,1);
         stq_le_p(packet+16,s->video_raw_epoch+1);stl_le_p(packet+24,w);stl_le_p(packet+28,h);
         stl_le_p(packet+32,pitch);stl_le_p(packet+36,14);stq_le_p(packet+40,bytes);
@@ -505,8 +570,16 @@ static bool video_raw_receive(NikonZ9State *s)
     }
     if (s->video_raw_receiver_banks_model) { video_raw_packet_overwrite(s,output,capacity); }
     bool ok=address_space_write(&address_space_memory,output,MEMTXATTRS_UNSPECIFIED,packet,capacity)==MEMTX_OK;
-    g_free(packet);
-    if (!ok) { s->video_raw_encode_rejects++;return false; }
+    if (!s->video_raw_he_codec_model) { g_free(packet); }
+    if (!ok) {
+        if (s->video_raw_receiver_banks_model) {
+            s->video_raw_packet_owned=video_raw_owned_packets(s)!=0;
+        }
+        g_clear_pointer(&s->video_raw_decoded_packet,g_free);
+        s->video_raw_decoded_packet_bytes=0;
+        s->video_raw_encode_rejects++;
+        return false;
+    }
     s->video_raw_epoch++;s->video_raw_packet_owned=true;s->video_raw_packet_row=row;
     s->video_raw_packet_address=output;s->video_raw_encode_jobs++;s->video_raw_internal_bytes+=bytes;
     if (s->video_raw_packet_ring_model) {
@@ -546,6 +619,11 @@ static bool video_raw_receive(NikonZ9State *s)
      * group1 bit26; attaching that finite event stalls all later frames.
      * Receiver/decoder/output ownership already prevents every overwrite. */
     engine152c_stream_irq_update(s);
+    if (s->source_pacing.enabled || source_free(s)) {
+        /* the decoder starts on this packet, not on the next lab tick */
+        s->source_pacing_decode_retries_left=64;
+        timer_mod_anticipate_ns(s->video_raw_timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+1000000);
+    }
     if (s->engine152c_stream_stopping) {
         /* That was the frame running when +8=0 was written. */
         s->engine152c_stream_last_frames++;engine152c_stream_stop(s);
@@ -553,6 +631,7 @@ static bool video_raw_receive(NikonZ9State *s)
     return true;
 }
 
+static void video_forced_stop_retry(NikonZ9State *s);
 static void video_raw_tick(void *opaque)
 {
     NikonZ9State *s=opaque;
@@ -568,8 +647,18 @@ static void video_raw_tick(void *opaque)
             engine152c_stream_irq_update(s);
         }
     }
-    if (s->video_raw_packet_owned) { video_raw_decode(s); }
+    bool decoded=s->video_raw_packet_owned && video_raw_decode(s);
+    if (s->source_pacing.enabled || source_free(s)) {
+        int64_t soon=qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+1000000;
+        if (decoded) { timer_mod_anticipate_ns(s->raw_pipeline_timer,soon); }
+        if ((s->video_raw_packet_owned || s->video_raw_receiver_notify_pending) &&
+            s->source_pacing_decode_retries_left) {
+            s->source_pacing_decode_retries_left--;
+            timer_mod_anticipate_ns(s->video_raw_timer,soon);
+        }
+    }
     video_backend_drain_tick(s);
+    video_forced_stop_retry(s);
     /* Input producer runs on the original source clock via D980 tick. */
 }
 
@@ -646,6 +735,7 @@ static char *get_video_raw_transport_state(Object *obj, Error **errp)
         "\"queued_input_enabled\":%s,\"input_events\":%" PRIu64 ","
         "\"encoded_source_width\":%u,\"encoded_source_height\":%u,"
         "\"encoded_crop_x\":%u,\"encoded_crop_y\":%u,"
+        "\"codec_cache\":%s,\"encoder_cache_hits\":%" PRIu64 ",\"encoder_compressions\":%" PRIu64 ","
         "\"decoder_cache_hits\":%" PRIu64 ",\"decoder_decompressions\":%" PRIu64 "}}",
         video_raw_descriptor(s) ? "true" : "false",
         s->event_timing_active ? "true" : "false",
@@ -666,6 +756,8 @@ static char *get_video_raw_transport_state(Object *obj, Error **errp)
         s->video_raw_queued_input_model ? "true" : "false",s->video_raw_input_events,
         s->video_raw_source_width,s->video_raw_source_height,
         s->video_raw_crop_x,s->video_raw_crop_y,
+        video_raw_codec_cache_enabled()?"true":"false",
+        s->video_raw_encode_cache_hits,s->video_raw_compressions,
         s->video_raw_decode_cache_hits,s->video_raw_decompressions);
     return g_string_free(out, false);
 }

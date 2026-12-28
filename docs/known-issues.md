@@ -17,7 +17,7 @@
 - Image processing, RAW compression, HEVC, AVC and JPEG are working replacements for Nikon's hardware and microcode. Colour, noise, sharpness, exposure and file sizes do not match the camera.
 - R3D colour near black and white is not calibrated.
 - 10-bit H.265 holds a picture of 8-bit precision.
-- The sound of the proxy files is a fixed test tone. R3D and N-RAW files contain the simulated microphone signal.
+- Proxy audio uses a simulated AAC codec. Audio levels and timing have not been calibrated against a physical camera.
 - Autofocus works against a synthetic lens. It shows how the firmware behaves, not how well it focuses. Subject tracking always answers "nothing found".
 
 ## Recording

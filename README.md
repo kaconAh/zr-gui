@@ -1,42 +1,27 @@
 # zr-gui
 
-Desktop front end for an emulated Nikon ZR (firmware C2.00). Port of [z63ui](https://github.com/WonderLantern/z63-qemu/tree/main/z63ui) to the ZR, on top of [zr-qemu](https://github.com/WonderLantern/zr-qemu).
+Run Nikon ZR C2.00 in a desktop window on Apple silicon. Use the camera’s menus, feed a clip into live view, record to a virtual card and play it back inside the emulator.
 
-No camera firmware is included. You need your own, see [docs/firmware-files.md](docs/firmware-files.md).
+**Bring your own firmware.** You need the C2.00 MAIN image and a 256 MiB memory dump from your own ZR. The firmware update alone is insufficient. See [required files](docs/firmware-files.md) before building.
 
-![Live view](docs/images/live-view.png)
+![Nikon ZR live view in the macOS app](docs/images/live-view.png)
 
-## Differences from z63ui
+## What’s new
 
-- ZR body, buttons, dials, zoom rocker and touch screen
-- Python server and a Cocoa/WebKit window, no Go, Bun or MyGo
-- Presets that set the camera through its menu (R3D 6K, N-RAW, H.265, RAW + JPEG)
-- Sensor input: built-in test scenes, or your own image, clip or sequence
-- AF lens with focus ring, PDAF and face detection input
-- Microphone signal generator, battery level, CFexpress and microSD images
-- Recording (R3D NE, N-RAW, H.265, JPEG + NEF) and playback
-- Camera settings kept across restarts
-- HTTP API, control socket, [MCP server](docs/development.md#mcp)
+- **Frame Inspector** — Press `D` to open Developer tools, enable the inspector and step through changed LCD frames. Use it to catch a menu or warning that disappears too quickly to read.
+- **Recording diagnostics** — Check whether frames are advancing and distinguish a stalled recording from a slow live view.
+- **Playback and sound** — Updated RAW previews, H.265 playback and AAC proxy audio. The audio model also supports floating-point PCM.
+- **Experimental controls** — Simulate a timecode input, Wi-Fi events, HDMI or USB connections and power changes. These are local simulations. They do not connect to nearby devices.
 
-## Differences from zr-qemu
+## Try it
 
-- Firmware C2.00 instead of C1.11
-- Runs without GDB, qtest or scripted peers. Body, lens, sensor and audio peers are in the machine model.
-- `-icount sleep=off`: idle time is skipped. On an M3 Max: live view after 8 s (24 s with `sleep=on`), first menu 1.4 s (5 s), LCD about 15 fps.
+Use the touch screen, buttons, dials and zoom rocker. Press `M` for the menu, `P` for playback or `Z` to see the LCD at actual size.
 
-## Known issues
+Choose a built-in scene or supply an image, a clip or an image sequence. Adjust focus, microphone input and battery level. Presets walk the camera through its own menus for R3D NE, N-RAW, H.265 or RAW + JPEG.
 
-- Only ZR C2.00. Tested only on macOS, Apple silicon.
-- Slower than real time: 15 s of recording gives about 4 s of 25p.
-- ISP, RAW, HEVC/AVC and JPEG are functional replacements, not Nikon's algorithms. Not usable for judging image quality, exposure or AF accuracy.
-- Proxy audio is a fixed test tone. No ProRes.
-- H.265 recording can stop or crash the firmware on a loaded host.
-- No wake from standby.
-- Not verified against hardware.
+For automation, see the [HTTP API, control socket and MCP server](docs/development.md).
 
-More in [docs/known-issues.md](docs/known-issues.md).
-
-## Build
+## Build on macOS
 
 ```sh
 brew install python@3.12 ninja meson pkgconf glib pixman dtc jpeg-turbo x264 x265 ffmpeg
@@ -48,16 +33,21 @@ sh zrui/macos/build.sh                    # zrui/build/ZR.app
 
 ## Run
 
-```sh
-open zrui/build/ZR.app
-zrui/run.sh --open                        # browser
-```
+Open the desktop app with `open zrui/build/ZR.app` or start the browser interface with `zrui/run.sh --open`. The default mode is VIDEO. Use `zrui/run.sh --open --mode photo` for PHOTO.
 
-It boots in PHOTO and switches to VIDEO after about 30 s. Cards, recordings and logs are in `/tmp/zr-gui`. They can contain firmware data, so do not publish them.
+Keep your run directory (default `/tmp/zr-gui`) private. Virtual cards, snapshots, logs and diagnostic exports can contain camera data. Run `sh tests/run.sh` to test the project without firmware.
 
-Options, API and tests: [docs/development.md](docs/development.md)
+## Limitations
+
+- Emulation can run slower than real time.
+- Image processing, codecs and autofocus are approximations. The emulator cannot predict image quality, exposure or focus accuracy on a real ZR.
+- H.265 recording can stop or crash the guest on a busy Mac. ProRes recording and wake from standby remain unsupported.
+
+See [known issues](docs/known-issues.md) for details.
 
 ## Credits
+
+Port of [z63ui](https://github.com/WonderLantern/z63-qemu/tree/main/z63ui) to the ZR, built on [zr-qemu](https://github.com/WonderLantern/zr-qemu).
 
 Author: kaconAh. Co-authored by Claude, Antigravity and Codex.
 

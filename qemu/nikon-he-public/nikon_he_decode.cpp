@@ -1,5 +1,6 @@
 /* WonderLantern modification, 2026-10-16: geometry, prediction mapping,
  * lifetime/complete-frame/entropy bounds and defined signed arithmetic.
+ * 2026-12-23: tiles are decoded by several threads, output unchanged.
  * See runtime-source-receipt.json and the two patches in the parent folder.
  * Original copyright and dual-license notices follow unchanged. */
 /* -*- C++ -*-
@@ -27,6 +28,9 @@ it under the terms of the one of two licenses as you choose:
 #include "nikon_he_predecessor.h"
 #include "nikon_he_precinct_decode.h"
 #include "nikon_he_predict_lut.h"
+#include "nikon_he_gtli_table.h"
+#include "../nikon-he-parallel.h"
+#include <vector>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
@@ -121,18 +125,22 @@ HeDecodeResult decode_nikon_he_image(
     // 5. Allocate image-wide tile_coeff_buf and carry buffers.
     int32_t* tile_coeff_buf = new int32_t[static_cast<size_t>(n_tiles) * kStripesPerTile * stripe_ints]();
     int32_t* step1_scratch = new int32_t[static_cast<size_t>(n_tiles) * kStripesPerTile * stripe_ints]();
-    int32_t* overflow = new int32_t[2 * stripe_ints]();
-
     // 6. PASS 1: decode all tiles into tile_coeff_buf. step1/step2 need
     //    cross-tile reads to find next/prev tile's stripes, so all
     //    decode_tile calls must run BEFORE any step1 call.
+    //    A tile takes only its first two stripes from the tile before it and
+    //    never computes with them. So every tile runs on its own with an own
+    //    overflow buffer, and those stripes are filled in afterwards.
     int loop_n_tiles = n_tiles;
-    for (int t = 0; t < loop_n_tiles; t++) {
+    const size_t tile_ints = static_cast<size_t>(kStripesPerTile) * stripe_ints;
+    std::vector<int32_t> overflow(static_cast<size_t>(n_tiles) * 2 * stripe_ints, 0);
+    std::vector<TileDecodeResult> tiles(n_tiles, TileDecodeResult{0, false});
+    const PictureHeader* header = active_picture_header();
+    wl_he::parallel(n_tiles, [&](size_t n) {
+        const int t = static_cast<int>(n);
+        set_active_picture_header(header);      // the pointer is per thread
         PrecinctPredecessorState pred_state;
         pred_state.init(config);
-        bool is_first = (t == 0);
-        bool is_last = (t == n_tiles - 1);
-
         int tile_prec_base = t * 16;
         int prec_count = 0;
         for (int p = 0; p < kPrecinctsPerTile; ++p) {
@@ -140,20 +148,34 @@ HeDecodeResult decode_nikon_he_image(
             if (file_idx >= n_file_precincts || !prec_ptrs[file_idx]) break;
             prec_count++;
         }
-
-        TileDecodeResult tile_result = decode_tile(
+        tiles[t] = decode_tile(
             prec_ptrs + tile_prec_base,
             prec_sizes + tile_prec_base,
             image_width, config, pred_state, predict_lut,
-            tile_coeff_buf, t, overflow,
-            is_first, is_last, prec_count);
-        if (!tile_result.success) goto cleanup;
+            tile_coeff_buf, t, overflow.data() + n * 2 * stripe_ints,
+            t == 0, t == n_tiles - 1, prec_count);
+        set_active_picture_header(nullptr);
+    });
+    set_active_picture_header(header);
+    for (int t = 0; t < n_tiles; t++) {
+        if (!tiles[t].success) goto cleanup;
         result.tiles_decoded++;
-        result.total_precincts += tile_result.precincts_decoded;
+        result.total_precincts += tiles[t].precincts_decoded;
+        if (!t) continue;
+        // The copied component (LB 2) of these stripes is the tile's own.
+        const int own_first = 3 * kband, own_last = own_first + li->memcpy_LB * 4;
+        const int32_t* from = overflow.data() + static_cast<size_t>(t - 1) * 2 * stripe_ints;
+        int32_t* to = tile_coeff_buf + static_cast<size_t>(t) * tile_ints;
+        for (int s = 0; s < 2; s++, from += stripe_ints, to += stripe_ints) {
+            std::memcpy(to, from, static_cast<size_t>(own_first) * sizeof(int32_t));
+            if (own_last < stripe_ints)
+                std::memcpy(to + own_last, from + own_last, static_cast<size_t>(stripe_ints - own_last) * sizeof(int32_t));
+        }
     }
 
     // 7. PASS 2: step1 over all tiles → step1_scratch.
-    for (int t = 0; t < loop_n_tiles; t++) {
+    wl_he::parallel(loop_n_tiles, [&](size_t n) {
+        const int t = static_cast<int>(n);
         bool is_first = (t == 0);
         bool is_last = (t == n_tiles - 1);
         int w_rows = (is_last && (image_height % 64) != 0)
@@ -176,11 +198,11 @@ HeDecodeResult decode_nikon_he_image(
                            step1_L, step1_H,
                            stripe_ints,
                            is_first, is_last);
-
-    }
+    });
 
     // 8. PASS 3: step2 over all tiles → out_bayer.
-    for (int t = 0; t < loop_n_tiles; t++) {
+    wl_he::parallel(loop_n_tiles, [&](size_t n) {
+        const int t = static_cast<int>(n);
         bool is_first = (t == 0);
         bool is_last = (t == n_tiles - 1);
         int w_rows = (is_last && (image_height % 64) != 0)
@@ -201,7 +223,7 @@ HeDecodeResult decode_nikon_he_image(
                          lut, out_bayer,
                          image_width, tile_row_start,
                          is_first, is_last);
-    }
+    });
 
     result.success = true;
 
@@ -210,7 +232,6 @@ cleanup:
     delete[] prec_sizes;
     delete[] tile_coeff_buf;
     delete[] step1_scratch;
-    delete[] overflow;
 
     return result;
 }

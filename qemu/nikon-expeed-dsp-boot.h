@@ -33,6 +33,14 @@ typedef struct WlDspBootChannel {
     uint64_t tx_requests, tx_confirmations, tx_acks, tx_cancelled;
     bool init_scheduled, init_ready, init_configured, rx_is_init;
     uint32_t init_opcode, init_group, init_program_bytes[2], init_crc[2];
+    unsigned preview_slot;
+    uint64_t preview_request;
+    /* timing model: a pass whose table is not read yet, and waiting messages */
+    bool lut_unread, lut_fw_valid;
+    uint32_t lut_fw_route, lut_fw_select;
+    uint64_t lut_grid;
+    uint32_t waiting[2][16], waiting_written[2];
+    unsigned waiting_count;
     uint8_t *init_program[2];
     uint64_t init_parameter, init_workspace;
     uint32_t init_workspace_bytes;
@@ -61,21 +69,178 @@ static void dsp_boot_irq_update(WlDspBootChannel *d)
 static bool dsp_session_ram_address(NikonZ9State *s, unsigned channel,
                                     uint32_t local, uint32_t bytes, uint64_t *physical)
 {
-    if (!s->dsp_ram_aperture_fixture || !bytes || channel >= 3) { return false; }
-    uint64_t *window = s->bus_windows[3 + channel][1][0];
-    uint64_t ram_bytes = MACHINE(s)->ram_size;
-    if (window[0] != 0x40000000 || window[1] != (UINT64_C(1) << 36) - ram_bytes ||
-            (window[2] != 0 && window[2] != UINT64_C(0x200000000)) ||
-            local < 0x40000000 || (uint64_t)local - 0x40000000 >= ram_bytes ||
-            bytes > ram_bytes - ((uint64_t)local - 0x40000000)) { return false; }
-    /* Original40ec1930/41381b9c maps cached CPUA0 to native SDRAM2G.
-     * Both the declared initial0 offset and configured2G backing address
-     * refer to this lab's same mapped work RAM. Other offsets stay strict. */
-    *physical = UINT64_C(0xa00000000) + local - 0x40000000;
-    return dma_ram_range(s, *physical, bytes);
+    /* The native mapper 40ec1894/413846d4 programs these windows. A window has to be
+     * programmed, or be the first one, and the whole block has to be mapped RAM. */
+    return s->dsp_ram_aperture_fixture && channel < 3 &&
+        dsp_window_translate(s->bus_windows[3 + channel][1], channel, local, bytes, physical) &&
+        dma_ram_range(s, *physical, bytes);
 }
 static bool dsp_session_overlap(uint64_t a, uint32_t na, uint64_t b, uint32_t nb)
 { return a < b + nb && b < a + na; }
+static bool dsp_init_busy(const WlDspBootChannel *d)
+{ return d->init_scheduled || d->init_ready || d->rx_is_init; }
+
+/* When the LCD next reads the picture, -1 while it is off. */
+static int64_t dsp_next_scan(NikonZ9State *s)
+{
+    if (!s->engine1548_scanout_timer || !timer_pending(s->engine1548_scanout_timer)) { return -1; }
+    bool late = s->timing_model.enabled && !s->scan_fetch_due;
+    return timer_expire_time_ns(s->engine1548_scanout_timer) +
+        (late ? s->timing_model.lcd_fetch_ns : 0);
+}
+static uint64_t dsp_scan_period(NikonZ9State *s)
+{
+    return s->timing_model.enabled && s->timing_model.lcd.num ?
+        nikon_tm_period(&s->timing_model.lcd) : playback_scan_period(s);
+}
+
+/* Bring the running pass up to now in guest RAM. Everything that writes or shows
+ * the picture calls this first, so rows change at their own virtual time without
+ * a timer for each of them. A picture that the scaler replaces during the pass
+ * gets the table in its lower rows only, as in RAM of a real pass. */
+static void dsp_pass_advance(NikonZ9State *s)
+{
+    WlLutPass *p = &s->lut_pass;
+    if (!p->active) { return; }
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    unsigned rows = nikon_tm_rows(&(NikonTmPass) { p->request, p->begin_ns, p->end_ns },
+                                  now, p->height) & ~1U;
+    unsigned count = rows > p->rows ? rows - p->rows : 0;
+    if (count) {
+        size_t bytes = (size_t)p->pitch * count;
+        uint64_t y = p->y + (uint64_t)p->pitch * p->rows;
+        uint64_t uv = p->uv + (uint64_t)p->pitch * (p->rows / 2);
+        g_autofree uint8_t *picture = g_malloc(bytes + bytes / 2);
+        bool ok = address_space_read(&address_space_memory, y, MEMTXATTRS_UNSPECIFIED,
+                                     picture, bytes) == MEMTX_OK &&
+            address_space_read(&address_space_memory, uv, MEMTXATTRS_UNSPECIFIED,
+                               picture + bytes, bytes / 2) == MEMTX_OK;
+        for (unsigned row = 0; ok && row < count; row += 2) {
+            preview_convert_pair(p->grid, picture + (size_t)row * p->pitch,
+                                 picture + (size_t)(row + 1) * p->pitch,
+                                 picture + bytes + (size_t)(row / 2) * p->pitch, p->width);
+        }
+        ok = ok && address_space_write(&address_space_memory, y, MEMTXATTRS_UNSPECIFIED,
+                                       picture, bytes) == MEMTX_OK &&
+            address_space_write(&address_space_memory, uv, MEMTXATTRS_UNSPECIFIED,
+                                picture + bytes, bytes / 2) == MEMTX_OK;
+        if (!ok) {
+            p->active = false;
+            unknown_access(s, y, 0, 4, true);
+            return;
+        }
+        nikon_tm_buffer_converted(&s->timing_model, p->y, p->uv, p->request, p->hash,
+                                  p->rows, rows);
+        p->rows = rows;
+    }
+    if (now >= p->end_ns) { p->active = false; }
+}
+
+static void dsp_preview_check_bank(NikonZ9State *s, uint64_t grid, WlPreviewLut *lut)
+{
+    /* C2.00 LUT banks live at 0xa04199a10 + slot * 0x7400 (grid at +0xc0).
+     * If this grid is inside a known LUT bank, check header magic == 0x7340. */
+    bool header_ok = true;
+    uint64_t lut_base = UINT64_C(0xa04199a10);
+    if (grid >= lut_base + 0xc0u && grid < lut_base + 10u * 0x7400u &&
+        ((grid - lut_base - 0xc0u) % 0x7400u) == 0) {
+        uint8_t hdr[4] = {0};
+        if (address_space_read(&address_space_memory, grid - 0xc0u,
+                               MEMTXATTRS_UNSPECIFIED, hdr, sizeof(hdr)) == MEMTX_OK) {
+            header_ok = (ldl_le_p(hdr) == 0x7340u);
+        }
+    }
+    nikon_cache_on_dma_read(&s->cache_coherency, CACHE_REGION_LUT_GRID,
+                            grid, lut->data, WL_LUT_BYTES, false, header_ok);
+}
+
+/* Table contents of a job: lut_grid at submission, lut_grid_read when the timing
+ * model's DSP reads it, lut_grid_done in RAM at completion. */
+static bool dsp_lut_grid_wanted(NikonZ9State *s)
+{
+    return !s->lut_detector_off || (s->frame_trace && (s->timing_model.enabled || s->frame_trace_lut));
+}
+static void dsp_lut_grid_event(NikonZ9State *s, const char *event, WlDspBootChannel *d,
+                               uint64_t hash)
+{
+    if (dsp_lut_grid_wanted(s)) {
+        zr_frame_event(s, event, 0, 0, 0, 0, 0, 0, d->preview_slot, d->preview_request, hash);
+    }
+}
+static void dsp_lut_grid_done(NikonZ9State *s, WlDspBootChannel *d)
+{
+    if (!s->frame_trace || (!s->timing_model.enabled && !s->frame_trace_lut)) { return; }
+    uint8_t now[WL_LUT_BYTES];
+    if (address_space_read(&address_space_memory, d->lut_grid, MEMTXATTRS_UNSPECIFIED,
+                           now, sizeof(now)) == MEMTX_OK) {
+        dsp_lut_grid_event(s, "lut_grid_done", d, nikon_lut_hash_grid(now, sizeof(now)));
+    }
+}
+
+/* Timing model: the DSP begins the pass. Table and picture are what RAM holds
+ * now, not what it held at submission. */
+static void dsp_preview_begin(WlDspBootChannel *d)
+{
+    NikonZ9State *s = d->owner;
+    WlPreviewLut *lut = &s->preview_luts[d->preview_slot];
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    dsp_pass_advance(s);
+    if (s->lut_pass.active) {       /* an early reply: the core is still writing */
+        timer_mod(d->init_timer, s->lut_pass.end_ns);
+        return;
+    }
+    d->lut_unread = false;
+    if (address_space_read(&address_space_memory, d->lut_grid, MEMTXATTRS_UNSPECIFIED,
+                           lut->data, WL_LUT_BYTES) != MEMTX_OK) {
+        d->init_scheduled = false;
+        nikon_lut_lc_on_dsp_fail(&s->lut_lifecycle, d->preview_request);
+        unknown_access(s, wl_dsp_mailboxes[d->channel] + 0x108, 1, 4, true);
+        return;
+    }
+    if (s->cache_coherency.enabled) { dsp_preview_check_bank(s, d->lut_grid, lut); }
+    lut->generation = s->preview_history.enabled ?
+        preview_generation(&s->preview_history, lut) : 0;
+    nikon_observe_lut_banks(s, d->lut_fw_valid, d->lut_fw_select);
+    nikon_lut_lc_on_dsp_submit(&s->lut_lifecycle, d->preview_slot, s->raw_pipeline_frames,
+                               lut->generation, d->preview_request, d->lut_grid,
+                               lut->data, WL_LUT_BYTES, d->lut_fw_valid,
+                               d->lut_fw_route, d->lut_fw_select);
+    uint64_t end = now + nikon_tf_dsp_lut_delay(&s->timing_fault,
+                                                nikon_tm_dsp_run(&s->timing_model));
+    end = nikon_tf_aim(&s->timing_fault, d->preview_request, now, end,
+                       dsp_next_scan(s), dsp_scan_period(s));
+    s->timing_model.pass[d->preview_slot] = (NikonTmPass) { d->preview_request, now, end };
+    if (s->timing_model.in_place) {
+        WlLutPass *p = &s->lut_pass;
+        *p = (WlLutPass) {
+            .active = true, .y = lut->y, .uv = lut->uv, .width = lut->width,
+            .height = lut->height, .pitch = lut->pitch, .begin_ns = now, .end_ns = end,
+            .request = d->preview_request,
+            .hash = s->lut_lifecycle.slots[d->preview_slot].grid_hash,
+        };
+        memcpy(p->grid, lut->data, sizeof(p->grid));
+    }
+    shown_picture_write(s, SHOWN_BY_DSP, lut->y, lut->uv, lut->height, lut->pitch, 2);
+    zr_frame_event(s, "lut_fetch", lut->y, lut->uv, lut->width, lut->height, lut->pitch, 2,
+                   d->preview_slot, d->preview_request, d->lut_grid);
+    dsp_lut_grid_event(s, "lut_grid_read", d, s->lut_lifecycle.slots[d->preview_slot].grid_hash);
+    timer_mod(d->init_timer, now + nikon_tm_reply_delay(&s->timing_model, end - now));
+}
+
+/* The DSP core lost its state: nothing it was doing can be used any more. What is
+ * in RAM stays, so the record of the scaler's writes stays too. */
+static void dsp_preview_forget(NikonZ9State *s, WlDspBootChannel *d)
+{
+    dsp_pass_advance(s);
+    s->lut_pass.active = false;
+    zr_frame_event(s, "reset", 0, 0, 0, 0, 0, 0, -1, 0, 0);
+    memset(s->preview_luts, 0, sizeof(s->preview_luts));
+    memset(s->timing_model.pass, 0, sizeof(s->timing_model.pass));
+    nikon_lut_lc_on_dsp_fail(&s->lut_lifecycle, d->preview_request);
+    d->preview_request = 0;
+    d->lut_unread = false;
+    nikon_lut_lc_reset_bindings(&s->lut_lifecycle);
+}
 /* C2.00 DSPS0 0x26, two in-place preview descriptors and an RGB grid.
  * Only model LCD transfer. Never modify guest video, encoder or raw data. */
 static bool dsp_preview_submit(NikonZ9State *s, WlDspBootChannel *d,
@@ -113,21 +278,21 @@ static bool dsp_preview_submit(NikonZ9State *s, WlDspBootChannel *d,
         dsp_session_overlap(uv, bytes / 2, grid, lut_bytes)) {
         return false;
     }
-    WlPreviewLut *lut = &s->preview_luts[0];
-    for (unsigned i = 0; i < ARRAY_SIZE(s->preview_luts); i++) {
-        WlPreviewLut *item = &s->preview_luts[i];
-        if (item->y == y) {
-            lut = item;
-            break;
-        }
-        if (item->frame < lut->frame) {
-            lut = item;
-        }
-    }
+    WlPreviewLut *lut = &s->preview_luts[preview_lut_slot(s->preview_luts,
+                                                          ARRAY_SIZE(s->preview_luts), y)];
+    zr_frame_event(s, "replace", y, uv, w, h, pitch, 2,
+                   lut - s->preview_luts, 0, 0);
+    uint64_t passed = lut->y == y && lut->uv == uv ? lut->generation : 0;
     lut->y = 0;
+    lut->request = 0;
+    d->preview_slot = (unsigned)(lut - s->preview_luts);
+    memset(&s->lut_lifecycle.slots[d->preview_slot], 0, sizeof(NikonLutSlotMeta));
     if (address_space_read(&address_space_memory, grid, MEMTXATTRS_UNSPECIFIED,
                            lut->data, lut_bytes) != MEMTX_OK) {
         return false;
+    }
+    if (s->cache_coherency.enabled && !s->timing_model.enabled) {
+        dsp_preview_check_bank(s, grid, lut);
     }
     lut->y = y;
     lut->uv = uv;
@@ -135,7 +300,25 @@ static bool dsp_preview_submit(NikonZ9State *s, WlDspBootChannel *d,
     lut->pitch = pitch;
     lut->width = w;
     lut->height = h;
-    s->preview_requests++;
+    lut->generation = s->preview_history.enabled ?
+        preview_generation(&s->preview_history, lut) : 0;
+    d->preview_request = lut->request = ++s->preview_requests;
+    {
+        uint32_t fw_route = 0, fw_select = 0;
+        bool fw_valid = nikon_read_fw_lut_ctrl(s, &fw_route, &fw_select);
+        nikon_observe_lut_banks(s, fw_valid, fw_select);
+        nikon_lut_lc_on_dsp_submit(&s->lut_lifecycle,
+                                   (unsigned)(lut - s->preview_luts),
+                                   s->raw_pipeline_frames, lut->generation,
+                                   s->preview_requests, grid,
+                                   lut->data, lut_bytes,
+                                   fw_valid, fw_route, fw_select);
+        d->lut_fw_valid = fw_valid;
+        d->lut_fw_route = fw_route;
+        d->lut_fw_select = fw_select;
+    }
+    zr_frame_event(s, "lut", y, uv, w, h, pitch, 2,
+                   lut - s->preview_luts, s->preview_requests, grid);
     d->init_is_correction = false;
     d->init_opcode = words[0];
     d->init_group = 0;
@@ -145,7 +328,28 @@ static bool dsp_preview_submit(NikonZ9State *s, WlDspBootChannel *d,
     d->init_reject_code = 0;
     d->init_requests++;
     d->init_scheduled = true;
-    timer_mod(d->init_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + WL_DSP_BOOT_DELAY_NS);
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t start = now + nikon_tf_dsp_stall(&s->timing_fault, d->preview_request);
+    d->lut_grid = grid;
+    if (!s->timing_model.enabled && !s->lut_detector_off) {     /* read right at submission */
+        zr_frame_event(s, "lut_fetch", y, uv, w, h, pitch, 2, d->preview_slot, d->preview_request, grid);
+    }
+    lv_flag_event(s, 1);
+    /* the hash of the submission above */
+    dsp_lut_grid_event(s, "lut_grid", d, s->lut_lifecycle.slots[d->preview_slot].grid_hash);
+    if (s->timing_model.enabled) {
+        /* A second pass over the same picture applies the table twice in RAM. */
+        s->timing_model.repeated_passes += passed && passed == lut->generation;
+        d->lut_unread = true;
+        s->timing_model.pass[d->preview_slot] =
+            (NikonTmPass) { d->preview_request, UINT64_MAX - 1, UINT64_MAX };
+        timer_mod(d->init_timer, start + nikon_tm_dsp_start(&s->timing_model));
+        return true;
+    }
+    shown_picture_write(s, SHOWN_BY_DSP, y, uv, h, pitch, 2);
+    timer_mod(d->init_timer, nikon_tf_aim(&s->timing_fault, d->preview_request, start,
+        start + nikon_tf_dsp_lut_delay(&s->timing_fault, WL_DSP_BOOT_DELAY_NS),
+        dsp_next_scan(s), dsp_scan_period(s)));
     return true;
 }
 static bool dsp_correction_submit(NikonZ9State *s, WlDspBootChannel *d,
@@ -600,6 +804,19 @@ static void dsp_session_initialize(void *opaque)
 {
     WlDspBootChannel *d = opaque;
     if (!d->init_scheduled || d->reset_held) { return; }
+    bool lut_job = !d->channel && d->init_opcode == 0x26 && d->preview_request;
+    if (lut_job && d->lut_unread) { dsp_preview_begin(d); return; }
+    if (lut_job && d->owner->timing_fault.dsp_reset &&
+        nikon_tf_hits(&d->owner->timing_fault, d->preview_request)) {
+        d->owner->timing_fault.resets_injected++;
+        dsp_preview_forget(d->owner, d);
+        if (d->owner->timing_fault.dsp_reset == 2) {
+            d->init_scheduled = false;
+            d->init_cancelled++;
+            return;
+        }
+    }
+    if (lut_job) { dsp_pass_advance(d->owner); }
     if (d->init_is_correction) { correction_initialize(&d->correction); }
     /* Only the validated, owned initialization workspace is cleared. This
      * is a declared functional assumption, not reconstructed vendor code. */
@@ -618,6 +835,39 @@ static void dsp_session_initialize(void *opaque)
     d->init_scheduled = false;
     d->init_configured = d->init_ready = true;
     d->init_completed++;
+    if (!d->channel && d->init_opcode == 0x26 && d->preview_request) {
+        NikonZ9State *s = d->owner;
+        if (nikon_lut_lc_on_dsp_complete(&s->lut_lifecycle,
+                                         d->preview_slot, d->preview_request)) {
+            WlPreviewLut *lut = &s->preview_luts[d->preview_slot];
+            zr_frame_event(s, "lut_done", lut->y, lut->uv, lut->width, lut->height,
+                           lut->pitch, 2, d->preview_slot, d->preview_request,
+                           s->lut_lifecycle.slots[d->preview_slot].grid_addr);
+            dsp_lut_grid_done(s, d);
+            NikonTimingFaultState *tf = &s->timing_fault;
+            if (tf->handover_stall_ns && nikon_tf_hits(tf, d->preview_request) &&
+                s->engine1548_last_frame_has_video) {
+                uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+                s->handover_until_ns = now + tf->handover_stall_ns;
+                s->handover_y = s->engine1548_video_y;
+                s->handover_uv = s->engine1548_video_uv;
+                tf->handover_stalls_injected++;
+                zr_frame_event(s, "handover_stall", s->handover_y, s->handover_uv, 0, 0, 0, 0,
+                               d->preview_slot, d->preview_request, tf->handover_stall_ns);
+            }
+            if (tf->recycle_plane && nikon_tf_hits(tf, d->preview_request)) {
+                /* Bookkeeping only: the bytes of the plane stay. */
+                uint64_t plane = tf->recycle_plane == 1 ? lut->y : lut->uv;
+                preview_invalidate(&s->preview_history, plane, plane,
+                                   lut->height / 2, lut->pitch, 1);
+                tf->recycles_injected++;
+                zr_frame_event(s, "recycle", lut->y, lut->uv, lut->width, lut->height,
+                               lut->pitch, 2, d->preview_slot, d->preview_request,
+                               tf->recycle_plane);
+            }
+        }
+        d->preview_request = 0;
+    }
     dsp_session_try_reply(d);
 }
 static bool dsp_session_submit(NikonZ9State *s, WlDspBootChannel *d,
@@ -704,6 +954,29 @@ invalid:
     g_free(copies[0]); g_free(copies[1]);
     return false;
 }
+static bool dsp_channel0_submit(NikonZ9State *s, WlDspBootChannel *d,
+                                const uint32_t *words, uint32_t written)
+{
+    if (words[0] == 0x26) { return dsp_preview_submit(s, d, words, written); }
+    if (s->dsp_correction_init_model && (words[0] == 0 || words[0] == 1 || words[0] == 4 ||
+                                         (s->zr_photo_capture_model && words[0] == 6))) {
+        return dsp_correction_submit(s, d, words, written);
+    }
+    return dsp_session_submit(s, d, words, written);
+}
+/* Timing model: the job channel is free again, take the oldest waiting message. */
+static void dsp_channel0_next(NikonZ9State *s, WlDspBootChannel *d)
+{
+    if (!d->waiting_count || dsp_init_busy(d)) { return; }
+    uint32_t words[16], written = d->waiting_written[0];
+    memcpy(words, d->waiting[0], sizeof(words));
+    memcpy(d->waiting[0], d->waiting[1], sizeof(words));
+    d->waiting_written[0] = d->waiting_written[1];
+    d->waiting_count--;
+    if (!dsp_channel0_submit(s, d, words, written)) {
+        unknown_access(s, wl_dsp_mailboxes[d->channel] + 0x108, 1, 4, true);
+    }
+}
 static void dsp_boot_tx_complete(void *opaque)
 {
     WlDspBootChannel *d = opaque;
@@ -752,8 +1025,9 @@ static bool dsp_boot_csr_write(NikonZ9State *s, hwaddr addr,
             motion_job_reset(&d->motion);
             correction_reset(&d->correction);
             if (!channel) {
-                memset(s->preview_luts, 0, sizeof(s->preview_luts));
+                dsp_preview_forget(s, d);
             }
+            d->waiting_count = 0;
             d->init_is_correction = false;
             if (d->init_scheduled || d->init_ready || d->rx_is_init) { d->init_cancelled++; }
             timer_del(d->init_timer);
@@ -909,6 +1183,7 @@ static bool dsp_boot_mailbox_access(NikonZ9State *s, hwaddr addr,
                     }
                 } else { d->acknowledgements++; }
                 d->rx_is_init = false;
+                dsp_channel0_next(s, d);
             }
             break;
         case 0x34:
@@ -924,7 +1199,16 @@ static bool dsp_boot_mailbox_access(NikonZ9State *s, hwaddr addr,
                 !d->tx_written[slot] || (d->tx_written[slot] & (d->tx_written[slot] + 1))) {
                 goto invalid;
             }
-            if (s->dsp_motion_functional_model && d->channel == 1 && d->tx[slot][0] == 0x18) {
+            if (s->timing_model.enabled && s->timing_model.queue && s->dsp_session_init_model &&
+                    !d->channel && dsp_init_busy(d)) {
+                if (d->waiting_count == ARRAY_SIZE(d->waiting)) {
+                    s->timing_model.dsp_queue_full++;
+                    goto invalid;
+                }
+                memcpy(d->waiting[d->waiting_count], d->tx[slot], sizeof(d->waiting[0]));
+                d->waiting_written[d->waiting_count++] = d->tx_written[slot];
+                s->timing_model.dsp_queued++;
+            } else if (s->dsp_motion_functional_model && d->channel == 1 && d->tx[slot][0] == 0x18) {
                 if (!dsp_moving_submit(s, d, d->tx[slot], d->tx_written[slot])) { goto invalid; }
             } else if (s->dsp_motion_functional_model && d->channel == 1 &&
                     (d->tx[slot][0] == 0x1a || d->tx[slot][0] == 0x1b)) {

@@ -10,6 +10,7 @@
 #include "nikon-wave5-codec.h"
 #include "nikon-wave5-decode.h"
 #include "nikon-wave5-ring.h"
+#include "nikon-wave5-source.h"
 
 #define WL_W5_BASE UINT64_C(0x16010000)
 #define WL_W5_INSTANCES 4
@@ -42,6 +43,14 @@ typedef struct WlWave5Instance {
     bool report_requested;
     uint32_t header_lengths[4]; /* AUD, VPS (HEVC only), SPS, PPS; no prefix */
     WlHevcCodec *codec;
+    /* ENC: sources taken, and per source (index & 7) what its coded picture
+     * returns. The GOP group has at most 4 pictures. */
+    WlGopRequest gop;
+    WlRateRequest rate;
+    uint32_t gop_pictures[8];
+    unsigned gop_count, pic_type;
+    uint64_t sources, result_pts;
+    struct { unsigned index, surface; } taken[8];
     /* DEC state (modes 0 = HEVC DEC, 2 = AVC DEC) */
     WlVideoDecoder *dec;
     uint32_t bs_start, bs_size, bs_rd_ptr, bs_wr_ptr;
@@ -49,13 +58,15 @@ typedef struct WlWave5Instance {
     uint32_t bs_endian, bs_mode;
     bool bs_end_flag, dec_wtl;
     unsigned dec_min_fb, dec_delay, dec_profile, dec_level;
-    uint32_t disp_flag;
+    uint32_t disp_flag, dec_written; /* decoded slots with a successful DMA pending display */
     int32_t dec_display_idx, dec_decoded_idx;
     uint32_t dec_pic_type, dec_poc;
     uint32_t dec_rd_ptr, dec_wr_ptr;
     unsigned dec_linear_count, dec_fbc_count;
     WlWave5DecFb dec_linear_fb[WL_W5_DEC_MAX_FB];
     WlWave5DecFb dec_fbc_fb[WL_W5_DEC_MAX_FB];
+    unsigned failure;     /* reason for GET_RESULT when the picture command failed, 0: it did not */
+    uint64_t encode_failures;
 } WlWave5Instance;
 
 typedef struct WlWave5Job {
@@ -71,6 +82,8 @@ typedef struct WlWave5Job {
     unsigned stored;      /* encoded bytes already in guest RAM */
     bool stalled;         /* waits (or waited) for the next bitstream buffer */
     bool picture;         /* false: parameter sets or EOS */
+    bool flush;           /* no source; a picture of the reordered GOP is due */
+    WlVideoResult coded;
     int recon_index;
     bool done, valid;
 } WlWave5Job;
@@ -240,7 +253,16 @@ static void *wave5_encode_worker(void *opaque)
     unsigned bpp=i->depth>8 ? 2 : 1;
     uint8_t *planes[3]={job->input,job->input+(uint64_t)i->width*i->height*bpp,
         job->input+(uint64_t)i->width*i->height*bpp*5/4};
-    bool valid=wl_hevc_picture(i->codec,planes,job->strides,job->pts,job->encoded,&job->nal_type);
+    bool valid=wl_video_picture(i->codec,job->flush ? NULL : planes,job->strides,job->pts,job->encoded,&job->coded);
+    /* Tests only: this picture and all later ones fail like after a codec error. */
+    const char *fail=getenv("ZR_WAVE5_FAIL_PICTURE");
+    if (fail && *fail && !job->flush && job->pts>=(uint64_t)atoi(fail)) { valid=false; }
+    if (!valid && job->flush && i->encode_failures) {
+        /* The failure is reported already. The stream still ends, so STOP does too. */
+        memset(&job->coded,0,sizeof(job->coded));g_byte_array_set_size(job->encoded,0);
+        job->coded.end=valid=true;
+    }
+    job->nal_type=job->coded.nal_type;
     /* Diagnostic only (P13): ZR_WAVE5_HOST_DELAY_MS simulates a slow host encoder. */
     static int host_delay_ms=-1;
     if (host_delay_ms<0) { const char *e=getenv("ZR_WAVE5_HOST_DELAY_MS"); host_delay_ms=e?atoi(e):0; }
@@ -249,6 +271,14 @@ static void *wave5_encode_worker(void *opaque)
     job->valid=valid;job->done=true;
     qemu_mutex_unlock(&job->owner->lock);
     return NULL;
+}
+
+/* Leases of sources whose coded picture was not returned. */
+static void wave5_release_taken(WlWave5State *w,WlWave5Instance *i)
+{
+    for (unsigned n=0;n<G_N_ELEMENTS(i->taken);n++) {
+        video_main_release(w->board,i->taken[n].surface);i->taken[n].surface=0;
+    }
 }
 
 static void wave5_job_free(WlWave5Job *job)
@@ -294,9 +324,23 @@ static void wave5_result(WlWave5State *w,WlWave5Instance *i,WlWave5Job *job)
     i->nal_type=job->nal_type;i->source_index=job->source_index;i->result=true;
     i->complete_tick=wave5_virtual_tick();
     if (job->picture) {
-        i->pictures++;w->board->serial5_pcm_encoded_pictures++;
-        i->main_surface=job->main_surface;i->recon_index=(i->pictures-1)%2;
-        w->input_bytes+=job->input_bytes;w->input_crc=job->input_crc;
+        if (!job->flush) {
+            /* The video clock counts sources, not returned pictures. */
+            i->sources++;w->board->serial5_pcm_encoded_pictures++;
+            i->taken[job->pts&7].index=job->source_index;i->taken[job->pts&7].surface=job->main_surface;
+            w->input_bytes+=job->input_bytes;w->input_crc=job->input_crc;
+        }
+        if (job->coded.delayed) {
+            /* RECON_IDX_FLAG_ENC_DELAY: ZR 40e3c8e0 takes no picture and no
+             * released source from this result and goes on. */
+            i->recon_index=-2;i->source_index=UINT32_MAX;
+        } else {
+            unsigned slot=job->coded.pts&7;
+            i->pictures++;i->recon_index=(i->pictures-1)%2;
+            i->pic_type=job->coded.pic_type;i->result_pts=job->coded.pts;
+            i->source_index=i->taken[slot].index;
+            i->main_surface=i->taken[slot].surface;i->taken[slot].surface=0;
+        }
     } else { i->recon_index=job->recon_index; }
     w->output_bytes+=i->bytes;w->output_crc=crc32(0,job->encoded->data,job->encoded->len);
 }
@@ -308,6 +352,16 @@ static void wave5_discard_stalled(WlWave5State *w)
     timer_del(w->timer);
     video_main_release(w->board,w->job->main_surface);
     wave5_job_free(w->job);w->job=NULL;w->board->wave5_busy=false;
+}
+
+/* The call that completes the first group of a reordered GOP period makes the
+ * whole start of the period on the host, several pictures and new encoders, but
+ * is one picture for the VPU. That host time must not reach the guest. */
+static bool wave5_period_start(const WlWave5Job *job)
+{
+    const WlWave5Instance *i=job->instance;
+    return i->gop.size && !job->flush && i->keyframe_period &&
+        job->pts%i->keyframe_period==i->gop.size-1;
 }
 
 static void wave5_tick(void *opaque)
@@ -327,7 +381,7 @@ static void wave5_tick(void *opaque)
      * and honor an explicit machine setting in either direction. */
     bool sync_picture = w->board->wave5_sync_completion ||
         (!w->board->wave5_sync_explicit && w->board->encoder_source_backpressure_model &&
-         job->picture && job->instance->codec_mode == 1);
+         job->picture && (job->instance->codec_mode == 1 || wave5_period_start(job)));
     for (unsigned spin=0; !done && sync_picture && spin<20000; spin++) {
         g_usleep(500);
         qemu_mutex_lock(&w->lock);done=job->done;qemu_mutex_unlock(&w->lock);
@@ -335,7 +389,14 @@ static void wave5_tick(void *opaque)
     if (!done) { timer_mod(w->timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+1000000);return; }
     WlWave5Instance *i=job->instance;
     bool resumed=job->stalled;
-    int stored=job->valid && job->encoded->len ? wave5_store(w,i,job) : -1;
+    if (job->valid && job->coded.end) {
+        /* Last answer after the flush: the same end of stream as without reordering. */
+        static const uint8_t eos[]={0,0,0,1,0x0a,0x80};
+        g_byte_array_append(job->encoded,eos,sizeof(eos));
+        job->coded.end=false;job->picture=false;job->recon_index=-1;job->nal_type=10;
+    }
+    int stored=job->valid && job->coded.delayed ? 1 :
+        job->valid && job->encoded->len ? wave5_store(w,i,job) : -1;
     if (!stored) { wave5_stall(w,i,job,resumed);return; }
     if (stored>0 && !wave5_report(w,i)) { stored=-1; }
     w->job=NULL;
@@ -344,20 +405,61 @@ static void wave5_tick(void *opaque)
         if (resumed) { wave5_raise(w,i-w->instance,1U<<8);w->board->wave5_busy=false; }
         else { w->regs[WL_W5_REG(0x1e0)]=1;wave5_complete(w,1U<<8); }
     } else {
-        /* An actual encoder error or overflow is a failed command, never a
-         * zero-byte successful picture. */
+        /* An actual encoder error or overflow is a failed picture, never a
+         * zero-byte successful one. The command itself was accepted: it ends
+         * with its interrupt, and GET_RESULT tells the failure (1dc = 0, reason
+         * in 1d8; ZR 40e599f8 -> 40e59c34). Without the interrupt the firmware
+         * waits for ever and recording cannot be stopped. The reason of an
+         * overflow (10000) is known from that code, the one of a codec error is not. */
+        bool overflow=job->valid && !i->ring && job->encoded->len>job->capacity;
+        fprintf(stderr,"wave5: encoder failure, picture lost: instance=%u source=%" PRIu64 " returned=%" PRIu64 " %s\n",
+                (unsigned)(i-w->instance),job->pts,i->pictures,
+                !job->valid ? "codec error" : overflow ? "output buffer too small" : "no output");
         fprintf(stderr,"Z9_WAVE5_ENCODE_FAIL valid=%d len=%u capacity=%" PRIu64 " dma=%d width=%u height=%u pictures=%u\n",
                 job->valid,job->encoded->len,(uint64_t)job->capacity,
                 dma_ram_range(w->board,job->output,job->capacity),i->width,i->height,(unsigned)i->pictures);
-        if (!resumed) {
-            w->regs[WL_W5_REG(0x108)]=0;w->regs[WL_W5_REG(0x10c)]=0x100;
-            w->regs[WL_W5_REG(0x70)]=0;
-        }
-        w->busy=false;w->board->wave5_busy=false;
+        i->failure=overflow ? 0x10000 : 1;i->encode_failures++;
+        i->bytes=0;i->result=true;i->recon_index=-2;i->source_index=UINT32_MAX;
+        i->complete_tick=wave5_virtual_tick();
+        if (job->picture && !job->flush) { i->sources++;w->board->serial5_pcm_encoded_pictures++; }
         w->rejections++;
+        /* Pictures held for the reordering are not returned any more. The
+         * firmware sends no other command after an error, so a surface kept
+         * here would stop the camera output, and with it the end of REC. */
+        wave5_release_taken(w,i);
         video_main_release(w->board,job->main_surface);
+        if (resumed) { wave5_raise(w,i-w->instance,1U<<8);w->board->wave5_busy=false; }
+        else { w->regs[WL_W5_REG(0x1e0)]=1;wave5_complete(w,1U<<8); }
     }
     wave5_job_free(job);
+}
+
+typedef struct WlWave5Unpack {
+    WlWave5Job *job;
+    const uint8_t *decoded;
+    const uint64_t *offsets;
+    unsigned plane,samples,stride,endian,packing;
+    bool justified,interleaved,nv21;
+} WlWave5Unpack;
+
+static void wave5_unpack_row(const WlWave5Unpack *c,unsigned y,const uint8_t *row)
+{
+    /* Native SRC_FORMAT332 inverts VDI32-bit-big code3 to12.
+     * Reverse byte lanes within each 32-bit storage word before
+     * sample unpacking. Complete rows and padding remain intact;
+     * another endian/layout still requires its own contract. */
+    WlWave5Job *job=c->job;
+    bool pair=c->interleaved && c->plane==1;
+    unsigned first=pair && c->nv21 ? 2 : c->plane;
+    wl_wave5_source_row(job->input+c->offsets[first]+(uint64_t)y*job->strides[first],
+        pair ? job->input+c->offsets[3-first]+(uint64_t)y*job->strides[3-first] : NULL,
+        row,c->samples,c->packing,c->endian==12,c->justified);
+}
+
+static void wave5_unpack_rows(void *opaque,unsigned begin,unsigned end)
+{
+    const WlWave5Unpack *c=opaque;
+    for (unsigned y=begin;y<end;y++) { wave5_unpack_row(c,y,c->decoded+(uint64_t)y*c->stride); }
 }
 
 static bool wave5_snapshot(WlWave5State *w,WlWave5Instance *i,WlWave5Job *job)
@@ -411,34 +513,17 @@ static bool wave5_snapshot(WlWave5State *w,WlWave5Instance *i,WlWave5Job *job)
     uint64_t offsets[3]={0,(uint64_t)i->width*i->height*bpp,(uint64_t)i->width*i->height*bpp*5/4};
     for (unsigned p=0;p<(interleaved ? 2 : 3);p++) {
         g_autofree uint8_t *row=g_malloc(strides[p]);
-        g_autofree uint8_t *decoded=NULL;
+        const uint8_t *decoded=NULL;
         w->source_rejection="compact source header, generation or payload integrity";
         if (main_mapping && !video_main_read(w->board,main_token,p,&decoded)) { return false; }
         w->source_rejection="source RAM read failed";
+        WlWave5Unpack unpack={.job=job,.decoded=decoded,.offsets=offsets,.plane=p,.samples=samples[p],.stride=strides[p],
+            .endian=endian,.packing=packing,.justified=justified,.interleaved=interleaved,.nv21=nv21};
+        if (decoded) { nikon_rows_run(wave5_unpack_rows,&unpack,rows[p],32);continue; }
         for (unsigned y=0;y<rows[p];y++) {
-            if (decoded) { memcpy(row,decoded+(uint64_t)y*strides[p],strides[p]); }
-            else if (address_space_read(&address_space_memory,addresses[p]+(uint64_t)y*strides[p],
+            if (address_space_read(&address_space_memory,addresses[p]+(uint64_t)y*strides[p],
                                   MEMTXATTRS_UNSPECIFIED,row,strides[p])!=MEMTX_OK) { return false; }
-            for (unsigned x=0;x<samples[p];x++) {
-                unsigned value;
-                /* Native SRC_FORMAT332 inverts VDI32-bit-big code3 to12.
-                 * Reverse byte lanes within each 32-bit storage word before
-                 * sample unpacking. Complete rows and padding remain intact;
-                 * another endian/layout still requires its own contract. */
-                if (!packing) { value=row[endian==12 ? (x^3u) : x]; }
-                else if (packing==1) {
-                    value=endian==12 ? lduw_be_p(row+((x*2)^2u)) : lduw_le_p(row+x*2);
-                    value=justified ? value>>6 : value&1023;
-                } else {
-                    uint32_t word=endian==12 ? ldl_be_p(row+(x/3)*4) : ldl_le_p(row+(x/3)*4);
-                    unsigned shift=justified ? 22-(x%3)*10 : (x%3)*10;
-                    value=(word>>shift)&1023;
-                }
-                unsigned dest=p,index=x;
-                if (interleaved && p==1) { dest=((x&1)^nv21) ? 2 : 1;index=x/2; }
-                uint8_t *out=job->input+offsets[dest]+(uint64_t)y*job->strides[dest]+index*bpp;
-                if (bpp==2) { stw_le_p(out,value); } else { *out=value; }
-            }
+            wave5_unpack_row(&unpack,y,row);
         }
     }
     job->input_crc=crc32(0,job->input,total);
@@ -447,31 +532,39 @@ static bool wave5_snapshot(WlWave5State *w,WlWave5Instance *i,WlWave5Job *job)
     return true;
 }
 
-static uint8_t *wave5_dec_read_bs(WlWave5State *w, WlWave5Instance *i,
-                                  uint32_t rd_ptr, uint32_t wr_ptr, size_t *out_len)
+/* The read and the write pointer must lie in the bitstream buffer. The address
+ * just after it means the start. */
+static bool wave5_dec_pointer(const WlWave5Instance *i, uint32_t *ptr)
 {
+    uint32_t off = *ptr - i->bs_start;
+    if (!i->bs_size || *ptr < i->bs_start || off > i->bs_size) { return false; }
+    if (off == i->bs_size) { *ptr = i->bs_start; }
+    return true;
+}
+
+/* Copy [rd_ptr, wr_ptr) over the end of the buffer. Equal pointers mean no
+ * data: *data stays NULL. False: bad pointers or unreadable memory. */
+static bool wave5_dec_read_bs(WlWave5State *w, WlWave5Instance *i,
+                              uint32_t rd_ptr, uint32_t wr_ptr, uint8_t **data, size_t *out_len)
+{
+    *data = NULL;
     *out_len = 0;
-    if (!i->bs_size || rd_ptr < i->bs_start || rd_ptr >= i->bs_start + i->bs_size ||
-        wr_ptr < i->bs_start || wr_ptr > i->bs_start + i->bs_size) {
-        return NULL;
-    }
-    if (wr_ptr == i->bs_start + i->bs_size) {
-        wr_ptr = i->bs_start;
-    }
+    if (!wave5_dec_pointer(i, &rd_ptr) || !wave5_dec_pointer(i, &wr_ptr)) { return false; }
+    if (rd_ptr == wr_ptr) { return true; }
     size_t len = 0;
     if (wr_ptr >= rd_ptr) {
         len = wr_ptr - rd_ptr;
     } else {
         len = (i->bs_start + i->bs_size - rd_ptr) + (wr_ptr - i->bs_start);
     }
-    if (!len || len > 64 * MiB) { return NULL; }
+    if (len > 64 * MiB) { return false; }
     uint8_t *buf = g_malloc(len + AV_INPUT_BUFFER_PADDING_SIZE);
     memset(buf + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
     if (wr_ptr >= rd_ptr) {
         uint64_t phys = 0;
         if (!wave5_address(w->board, rd_ptr, len, &phys) ||
             address_space_read(&address_space_memory, phys, MEMTXATTRS_UNSPECIFIED, buf, len) != MEMTX_OK) {
-            g_free(buf); return NULL;
+            g_free(buf); return false;
         }
     } else {
         size_t part1 = i->bs_start + i->bs_size - rd_ptr;
@@ -479,15 +572,16 @@ static uint8_t *wave5_dec_read_bs(WlWave5State *w, WlWave5Instance *i,
         uint64_t p1 = 0, p2 = 0;
         if (!wave5_address(w->board, rd_ptr, part1, &p1) ||
             address_space_read(&address_space_memory, p1, MEMTXATTRS_UNSPECIFIED, buf, part1) != MEMTX_OK) {
-            g_free(buf); return NULL;
+            g_free(buf); return false;
         }
         if (part2 && (!wave5_address(w->board, i->bs_start, part2, &p2) ||
             address_space_read(&address_space_memory, p2, MEMTXATTRS_UNSPECIFIED, buf + part1, part2) != MEMTX_OK)) {
-            g_free(buf); return NULL;
+            g_free(buf); return false;
         }
     }
     *out_len = len;
-    return buf;
+    *data = buf;
+    return true;
 }
 
 static uint32_t wave5_dec_advance_ptr(const WlWave5Instance *i, uint32_t ptr, size_t delta)
@@ -533,12 +627,17 @@ static bool wave5_dec_write_frame(WlWave5State *w, WlWave5Instance *i,
     }
 
     g_autofree uint8_t *row = g_malloc0(stride);
-    /* Write Y plane */
-    for (unsigned y = 0; y < fh; y++) {
+    /* A packed 8-bit plane needs no conversion. Only combine rows when
+     * there is no guest or source padding. The DMA range was checked above. */
+    bool direct_y = src_depth == 8 && !dst_10bit;
+    bool packed_y = direct_y && stride == fw && f->linesize[0] == (int)fw;
+    if (packed_y && address_space_write(&address_space_memory, py,
+                                        MEMTXATTRS_UNSPECIFIED, f->data[0], y_bytes) != MEMTX_OK) {
+        return false;
+    }
+    for (unsigned y = 0; !packed_y && y < fh; y++) {
         const uint8_t *src = f->data[0] + (size_t)y * f->linesize[0];
-        if (src_depth == 8 && !dst_10bit) {
-            memcpy(row, src, fw);
-        } else if (src_depth > 8 && !dst_10bit) {
+        if (src_depth > 8 && !dst_10bit) {
             unsigned shift = src_depth - 8;
             for (unsigned x = 0; x < fw; x++) {
                 row[x] = (uint8_t)(lduw_le_p(src + x * 2) >> shift);
@@ -548,13 +647,13 @@ static bool wave5_dec_write_frame(WlWave5State *w, WlWave5Instance *i,
             for (unsigned x = 0; x < fw; x++) {
                 stw_le_p(row + x * 2, (uint16_t)(lduw_le_p(src + x * 2) << shift));
             }
-        } else {
+        } else if (dst_10bit) {
             for (unsigned x = 0; x < fw; x++) {
                 stw_le_p(row + x * 2, (uint16_t)src[x] << 8);
             }
         }
         if (address_space_write(&address_space_memory, py + (uint64_t)y * stride,
-                                MEMTXATTRS_UNSPECIFIED, row, row_bytes) != MEMTX_OK) {
+                                MEMTXATTRS_UNSPECIFIED, direct_y ? src : row, row_bytes) != MEMTX_OK) {
             return false;
         }
     }
@@ -627,6 +726,14 @@ static bool wave5_dec_write_frame(WlWave5State *w, WlWave5Instance *i,
     return true;
 }
 
+/* ZR_WAVE5_TRACE=1: one line per command and per decoded picture. */
+static bool wave5_trace(void)
+{
+    static int trace = -1;
+    if (trace < 0) { const char *e = getenv("ZR_WAVE5_TRACE"); trace = e && *e == '1'; }
+    return trace;
+}
+
 static bool wave5_dec_command(WlWave5State *w, WlWave5Instance *i, unsigned command)
 {
     uint32_t *r = w->regs;
@@ -636,7 +743,8 @@ static bool wave5_dec_command(WlWave5State *w, WlWave5Instance *i, unsigned comm
         uint32_t bs_opt = r[WL_W5_REG(0x120)];
         uint32_t cmd_opt = r[WL_W5_REG(0x104)];
         size_t bs_len = 0;
-        g_autofree uint8_t *bs = wave5_dec_read_bs(w, i, rd_ptr, wr_ptr, &bs_len);
+        g_autofree uint8_t *bs = NULL;
+        wave5_dec_read_bs(w, i, rd_ptr, wr_ptr, &bs, &bs_len);
         fprintf(stderr, "Z9_WAVE5_DEC_INIT_SEQ mode=%u rd=%x wr=%x len=%zu opt=%x cmd_opt=%x bs_endian=%x",
                 i->codec_mode, rd_ptr, wr_ptr, bs_len, bs_opt, cmd_opt, i->bs_endian);
         if (bs && bs_len >= 8) {
@@ -650,6 +758,11 @@ static bool wave5_dec_command(WlWave5State *w, WlWave5Instance *i, unsigned comm
             fprintf(stderr, "Z9_WAVE5_DEC_INIT_SEQ error probe failed len=%zu\n", bs_len);
             return false;
         }
+        bool ready = i->dec ? wl_dec_flush(i->dec) : (i->dec = wl_dec_open(i->codec_mode)) != NULL;
+        if (!ready) {
+            fprintf(stderr, "Z9_WAVE5_DEC_INIT_SEQ error decoder not available mode=%u\n", i->codec_mode);
+            return false;
+        }
         i->width = seq.width; i->height = seq.height;
         memcpy(i->crop, seq.crop, sizeof(i->crop));
         i->depth = seq.depth; i->fps_n = seq.fps_n; i->fps_d = seq.fps_d;
@@ -657,9 +770,13 @@ static bool wave5_dec_command(WlWave5State *w, WlWave5Instance *i, unsigned comm
         i->dec_profile = seq.profile; i->dec_level = seq.level;
         i->bs_rd_ptr = rd_ptr; i->bs_wr_ptr = wr_ptr;
         i->bs_end_flag = (bs_opt & 1) != 0;
+        /* Only the unread display slot belongs to the discarded result.
+         * Slots already reported by GET_RESULT remain owned by the driver. */
+        if (i->result && i->dec_display_idx >= 0) {
+            i->disp_flag &= ~(1U << i->dec_display_idx);
+        }
+        i->result = false; i->dec_written = 0;
         i->configured = true; i->sequence_result = true;
-        if (!i->dec) { i->dec = wl_dec_open(i->codec_mode); }
-        else { wl_dec_flush(i->dec); }
         fprintf(stderr, "Z9_WAVE5_DEC_INIT_SEQ_OK %ux%u crop=[%u,%u,%u,%u] depth=%u fps=%u/%u min_fb=%u\n",
                 i->width, i->height, i->crop[0], i->crop[1], i->crop[2], i->crop[3],
                 i->depth, i->fps_n, i->fps_d, i->dec_min_fb);
@@ -708,6 +825,10 @@ static bool wave5_dec_command(WlWave5State *w, WlWave5Instance *i, unsigned comm
     } else if (command == 0x8000) { /* UPDATE_BS */
         uint32_t wr_ptr = r[WL_W5_REG(0x11c)];
         uint32_t bs_opt = r[WL_W5_REG(0x120)];
+        if (!wave5_dec_pointer(i, &wr_ptr)) {
+            fprintf(stderr, "Z9_WAVE5_DEC_UPDATE_BS error wr=%x bs=%x/%x\n", wr_ptr, i->bs_start, i->bs_size);
+            return false;
+        }
         i->bs_wr_ptr = wr_ptr;
         i->bs_end_flag = (bs_opt & 1) != 0;
         wave5_complete(w, 0);
@@ -722,51 +843,72 @@ static bool wave5_dec_command(WlWave5State *w, WlWave5Instance *i, unsigned comm
          * multiple access units still queued in [rd_ptr, wr_ptr); keep using
          * the AU parser so all remaining frames decode one by one. */
         bool pic_end = (i->bs_mode == 2);
+        size_t bs_len = 0;
+        g_autofree uint8_t *bs = NULL;
+        if (!wave5_dec_read_bs(w, i, rd_ptr, wr_ptr, &bs, &bs_len)) {
+            fprintf(stderr, "Z9_WAVE5_DEC_PIC error pointers rd=%x wr=%x bs=%x/%x\n",
+                    rd_ptr, wr_ptr, i->bs_start, i->bs_size);
+            return false;
+        }
         i->submit_tick = wave5_virtual_tick();
 
-        size_t bs_len = 0;
-        g_autofree uint8_t *bs = wave5_dec_read_bs(w, i, rd_ptr, wr_ptr, &bs_len);
+        /* A buffer is taken from the decoded picture on until it was shown and
+         * UPDATE_DISP_FLAG clears it. Without a free one nothing is decoded and
+         * no byte is consumed; the driver sees "no frame buffer" (-1/-3) and
+         * repeats the command. */
+        unsigned fb_count = i->dec_linear_count ? i->dec_linear_count : i->dec_fbc_count;
+        int chosen = -1;
+        for (unsigned n = 0; n < fb_count && n < WL_W5_DEC_MAX_FB; n++) {
+            if (!((i->disp_flag | i->dec->waiting) & (1U << n))) { chosen = (int)n; break; }
+        }
         size_t consumed = 0;
-        bool got_frame = false;
-        unsigned pic_type = 1;
-        bool ok = wl_dec_step(i->dec, bs, bs_len, stream_end, pic_end,
-                              &consumed, &got_frame, &pic_type);
+        WlDecResult pic;
+        bool ok = wl_dec_step(i->dec, bs, bs_len, stream_end, pic_end, chosen, &consumed, &pic);
         i->dec_rd_ptr = rd_ptr;
         i->bs_rd_ptr = wave5_dec_advance_ptr(i, rd_ptr, consumed);
         i->dec_wr_ptr = i->bs_rd_ptr;
-        i->dec_pic_type = pic_type;
-
-        if (!ok) {
-            fprintf(stderr, "Z9_WAVE5_DEC_PIC error rd=%x wr=%x len=%zu opt=%x\n", rd_ptr, wr_ptr, bs_len, bs_opt);
-            i->dec_display_idx = -1;
-            i->dec_decoded_idx = -1;
-        } else if (got_frame) {
-            unsigned fb_count = i->dec_linear_count ? i->dec_linear_count : i->dec_fbc_count;
-            int chosen = -1;
-            for (unsigned n = 0; n < fb_count && n < WL_W5_DEC_MAX_FB; n++) {
-                if (!(i->disp_flag & (1U << n))) { chosen = (int)n; break; }
-            }
-            if (chosen < 0 && fb_count > 0) { chosen = (int)(i->pictures % fb_count); }
-            if (chosen >= 0 && wave5_dec_write_frame(w, i, (unsigned)chosen, i->dec->frame)) {
-                i->disp_flag |= (1U << chosen);
-                i->dec_display_idx = chosen;
+        i->dec_pic_type = pic.pic_type;
+        if (!ok || pic.damaged) {
+            fprintf(stderr, "Z9_WAVE5_DEC_PIC %s rd=%x wr=%x len=%zu opt=%x\n", ok ? "damaged" : "error", rd_ptr, wr_ptr, bs_len, bs_opt);
+        }
+        /* The decoded index follows the stream and carries the pixels, the
+         * display index follows the picture order and may be another, earlier
+         * buffer: -3 while the order is still open, -1 only for the end (the
+         * driver stops the instance on it). */
+        i->dec_decoded_idx = -1;
+        if (pic.decoded) {
+            i->dec_written &= ~(1U << chosen);
+            if (wave5_dec_write_frame(w, i, (unsigned)chosen, i->dec->frame)) {
+                i->dec_written |= 1U << chosen;
                 i->dec_decoded_idx = chosen;
-                i->dec_poc = (uint32_t)i->pictures;
+                i->dec_poc = (uint32_t)pic.poc;
                 i->pictures++;
                 if (i->pictures <= 5 || (i->pictures % 30) == 0) {
-                    fprintf(stderr, "Z9_WAVE5_DEC_PIC frame=%" PRIu64 " fb=%d %dx%d fmt=%d consumed=%zu/%zu opt=%x disp_flag=%x\n",
-                            i->pictures, chosen, i->dec->frame->width, i->dec->frame->height,
+                    fprintf(stderr, "Z9_WAVE5_DEC_PIC frame=%" PRIu64 " fb=%d display=%d %dx%d fmt=%d consumed=%zu/%zu opt=%x disp_flag=%x\n",
+                            i->pictures, chosen, pic.display, i->dec->frame->width, i->dec->frame->height,
                             i->dec->frame->format, consumed, bs_len, bs_opt, i->disp_flag);
                 }
             } else {
                 fprintf(stderr, "Z9_WAVE5_DEC_WRITE error fb=%d fb_count=%u\n", chosen, fb_count);
-                i->dec_display_idx = -1;
-                i->dec_decoded_idx = -1;
             }
-        } else {
-            /* No frame ready yet (buffering or EOS drained) */
-            i->dec_display_idx = (stream_end && i->dec->draining) ? -1 : -3;
-            i->dec_decoded_idx = -1;
+        }
+        /* A delayed display can refer to an earlier failed write. Its
+         * destination still holds old or partial pixels, never show it. */
+        if (pic.display >= 0) {
+            uint32_t bit = 1U << pic.display;
+            if (i->dec_written & bit) {
+                i->dec_written &= ~bit;
+                i->disp_flag |= bit;
+            } else {
+                pic.display = -1;
+            }
+        }
+        i->dec_display_idx = pic.display >= 0 ? pic.display : i->dec->ended ? -1 : -3;
+        if (wave5_trace()) {
+            fprintf(stderr, "Z9_W5T DEC_PIC idx=%u rd=%x wr=%x len=%zu opt=%x end=%d mode=%u latency=%x consumed=%zu newrd=%x ok=%d frame=%d type=%u poc=%d display=%d flag=%x written=%d damaged=%d\n",
+                    (unsigned)(i - w->instance), rd_ptr, wr_ptr, bs_len, bs_opt, stream_end, i->bs_mode, r[WL_W5_REG(0x134)],
+                    consumed, i->bs_rd_ptr, ok, pic.decoded ? chosen : -1, pic.pic_type, pic.poc, i->dec_display_idx, i->disp_flag,
+                    i->dec_decoded_idx >= 0, pic.damaged);
         }
         i->complete_tick = wave5_virtual_tick();
         i->result = true;
@@ -845,7 +987,9 @@ static bool wave5_dec_command(WlWave5State *w, WlWave5Instance *i, unsigned comm
             wave5_complete(w, 0);
             return true;
         } else if (query == 8) { /* SET_BS_RD_PTR */
-            i->bs_rd_ptr = r[WL_W5_REG(0x11c)];
+            uint32_t rd_ptr = r[WL_W5_REG(0x11c)];
+            if (!wave5_dec_pointer(i, &rd_ptr)) { return false; }
+            i->bs_rd_ptr = rd_ptr;
             wave5_complete(w, 0);
             return true;
         } else if (query == 0x61) {
@@ -857,8 +1001,10 @@ static bool wave5_dec_command(WlWave5State *w, WlWave5Instance *i, unsigned comm
     } else if (command == 0x10 || command == 0x20) { /* FLUSH / DESTROY */
         if (command == 0x10) {
             fprintf(stderr, "Z9_WAVE5_DEC_FLUSH frames=%" PRIu64 " disp_flag=%x\n", i->pictures, i->disp_flag);
-            wl_dec_flush(i->dec);
-            i->disp_flag = 0; i->result = false; i->bs_end_flag = false;
+            /* The command itself succeeds; DEC_PIC tries again and reports a failure. */
+            if (i->dec && !wl_dec_flush(i->dec)) { fprintf(stderr, "Z9_WAVE5_DEC_FLUSH error no parser\n"); }
+            i->disp_flag = i->dec_written = 0;
+            i->result = i->sequence_result = false; i->bs_end_flag = false;
         } else {
             fprintf(stderr, "Z9_WAVE5_DEC_DESTROY mode=%u frames=%" PRIu64 "\n", i->codec_mode, i->pictures);
             wl_dec_close(i->dec);
@@ -875,8 +1021,7 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
 /* Diagnostic only (P13): ZR_WAVE5_TRACE=1 logs every command and its outcome. */
 static bool wave5_command(WlWave5State *w,unsigned command,bool core_start)
 {
-    static int trace=-1;
-    if (trace<0) { const char *e=getenv("ZR_WAVE5_TRACE"); trace=e&&*e=='1'; }
+    bool trace=wave5_trace();
     unsigned idx=w->regs[WL_W5_REG(0x110)]&0xffff;
     bool ok=wave5_command_body(w,command,core_start);
     if (trace) {
@@ -986,11 +1131,25 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
     } else if (command==0x200) {
         if (!i->created || i->result || i->codec) { return false; }
         if (r[WL_W5_REG(0x104)]==1) {
-            /* Counted custom GOP syntax retained. The functional profile
-             * uses low-delay IP references; reordering is not verified. */
-            if ((r[WL_W5_REG(0x11c)]&0xff)>8) { return false; }
+            if (wave5_trace()) {
+                fprintf(stderr,"Z9_W5T CUSTOM_GOP idx=%u count=%x pic=%x,%x,%x,%x,%x,%x,%x,%x\n",idx,r[WL_W5_REG(0x11c)],
+                        r[WL_W5_REG(0x120)],r[WL_W5_REG(0x124)],r[WL_W5_REG(0x128)],r[WL_W5_REG(0x12c)],
+                        r[WL_W5_REG(0x130)],r[WL_W5_REG(0x134)],r[WL_W5_REG(0x138)],r[WL_W5_REG(0x13c)]);
+            }
+            /* Used by SEQ_PARAM when it selects preset 0, the custom GOP. */
+            i->gop_count=r[WL_W5_REG(0x11c)]&0xff;
+            if (i->gop_count>8) { i->gop_count=0;return false; }
+            for (unsigned n=0;n<8;n++) { i->gop_pictures[n]=r[WL_W5_REG(0x120)+n]; }
             wave5_complete(w,1U<<9);
         } else if (r[WL_W5_REG(0x104)]==0) {
+            if (wave5_trace()) {
+                fprintf(stderr,"Z9_W5T SEQ_PARAM idx=%u mode=%u size=%x sps=%x gop=%x intra=%x r128=%x rate=%u rc=%x\n",idx,i->codec_mode,
+                        r[WL_W5_REG(0x11c)],r[WL_W5_REG(0x124)],r[WL_W5_REG(0x12c)],r[WL_W5_REG(0x130)],r[WL_W5_REG(0x128)],
+                        r[WL_W5_REG(0x154)],r[WL_W5_REG(0x158)]); /* bits per second; bit 0 = rate control on */
+                fprintf(stderr,"Z9_W5T SEQ_REGS idx=%u",idx);
+                for (unsigned o=0x104;o<0x200;o+=4) { if (r[WL_W5_REG(o)]) { fprintf(stderr," %x=%x",o,r[WL_W5_REG(o)]); } }
+                fputc('\n',stderr);
+            }
             unsigned size=r[WL_W5_REG(0x11c)],depth=(r[WL_W5_REG(0x124)]>>14)&15;
             unsigned width=size&0xffff,height=size>>16;
             unsigned n=r[WL_W5_REG(0x178)],d=r[WL_W5_REG(0x174)];
@@ -1004,8 +1163,15 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
             if (!width || !height || (width|height)&1 || (depth!=8 && depth!=10) ||
                 !n || !d || n>1000000 || d>1000000 || r[WL_W5_REG(0x170)] ||
                 ((crop[0]|crop[1]|crop[2]|crop[3])&1) || crop[0]+crop[2]>=width ||
-                crop[1]+crop[3]>=height ||
-                (i->codec_mode!=3 && (r[WL_W5_REG(0x138)] || r[WL_W5_REG(0x134)]))) { return false; }
+                crop[1]+crop[3]>=height || (i->codec_mode!=3 && (crop[0] || crop[1]))) {
+                fprintf(stderr,"wave5: sequence refused, mode=%u size=%x depth=%u rate=%u/%u crop=%x,%x r170=%x\n",
+                        i->codec_mode,size,depth,n,d,r[WL_W5_REG(0x138)],r[WL_W5_REG(0x134)],r[WL_W5_REG(0x170)]);
+                return false;
+            }
+            if (i->codec_mode!=3 && (crop[2] || crop[3])) {
+                fprintf(stderr,"wave5: HEVC sequence %ux%u shown %ux%u rate=%u/%u\n",
+                        width,height,width-crop[2],height-crop[3],n,d);
+            }
             memcpy(i->crop,crop,sizeof(crop));
             /* Public Wave5 INTRA_PARAM field layout. Native MOV indexing
              * follows the configured intra period; a host default250 GOP
@@ -1016,6 +1182,22 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
                 i->keyframe_period=(intra>>6)&0x7ff;
             }
             i->width=width;i->height=height;i->depth=depth;i->fps_n=n;i->fps_d=d;
+            memset(&i->gop,0,sizeof(i->gop));
+            if (i->codec_mode==3 && !(r[WL_W5_REG(0x12c)]&0xff) && i->gop_count) {
+                bool coded=wl_gop_parse(i->gop_count,i->gop_pictures,intra&63,&i->gop);
+                if (coded && i->gop.size && (w->lossless || i->keyframe_period%i->gop.size ||
+                                            !i->gop.qp_i || !i->gop.qp_p)) { coded=false;i->gop.size=0; }
+                if (!coded) {
+                    fprintf(stderr,"wave5: UNMODELLED AVC GOP coded as low delay, count=%u pic=%x,%x,%x,%x period=%u lossless=%d\n",
+                            i->gop_count,i->gop_pictures[0],i->gop_pictures[1],i->gop_pictures[2],i->gop_pictures[3],i->keyframe_period,w->lossless);
+                }
+            }
+            /* QPs of the first pictures: the GOP has its own, else INTRA_PARAM has the I QP. */
+            unsigned key_qp=i->codec_mode==3 ? intra&63 : (intra>>3)&63;
+            key_qp=key_qp && key_qp<=51 ? key_qp : 20;
+            unsigned first[3]={key_qp,MIN(51,key_qp+1),MIN(51,key_qp+1)};
+            if (i->gop.size) { first[0]=i->gop.qp_i;first[1]=i->gop.qp_p;first[2]=i->gop.qp_b[0] ? i->gop.qp_b[0] : i->gop.qp_p; }
+            i->rate=wl_rate_parse(r[WL_W5_REG(0x154)],r[WL_W5_REG(0x158)],r[WL_W5_REG(0x15c)],r[WL_W5_REG(0x168)],first);
             i->high_tier = ((r[WL_W5_REG(0x124)] >> 12) & 1) != 0;
             i->configured=true;
             /* P12: recording frame period for serial5-pcm-source-clock (audio paced by video). */
@@ -1062,17 +1244,24 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
             return false;
         }
         if (!i->codec) {
-            i->codec=wl_video_open(i->codec_mode,i->width,i->height,i->depth,i->fps_n,i->fps_d,w->lossless,i->crop,i->keyframe_period,i->high_tier);
+            i->codec=wl_video_open_rate(i->codec_mode,i->width,i->height,i->depth,i->fps_n,i->fps_d,w->lossless,i->crop,
+                                        i->keyframe_period,i->high_tier,&i->gop,&i->rate);
             if (!i->codec) { fprintf(stderr,"Z9_WAVE5_ENCPIC_FAIL codec open %ux%u\n",i->width,i->height); return false; }
         }
         unsigned option=r[WL_W5_REG(0x164)],source=r[WL_W5_REG(0x144)];
+        if (wave5_trace() && source!=UINT32_MAX && i->sources<4) {
+            fprintf(stderr,"Z9_W5T PIC_REGS idx=%u n=%" PRIu64,idx,i->sources);
+            for (unsigned o=0x104;o<0x200;o+=4) { if (r[WL_W5_REG(o)]) { fprintf(stderr," %x=%x",o,r[WL_W5_REG(o)]); } }
+            fputc('\n',stderr);
+        }
         /* Bit0 implicit headers, bit1 VCL; bit4 is PPS, not a picture.
          * Native header-only40e59dac requests VPS/SPS/PPS/AUD with0x3c. */
         bool headers=!(option&3);
         i->submit_tick=wave5_virtual_tick();
         i->report_requested=(r[WL_W5_REG(0x128)]&4)!=0;
         memset(i->header_lengths, 0, sizeof(i->header_lengths));
-        if (headers || source==UINT32_MAX) {
+        bool flush=!headers && source==UINT32_MAX && i->gop.size;
+        if (!flush && (headers || source==UINT32_MAX)) {
             GByteArray *payload=g_byte_array_new();
             bool ok=true;
             if (headers) { ok=wl_hevc_headers(i->codec,payload,option,i->header_lengths); }
@@ -1095,9 +1284,9 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
             }
         } else {
             WlWave5Job *job=g_new0(WlWave5Job,1);job->owner=w;job->instance=i;
-            job->source_index=source;job->pts=i->pictures;job->output=output;job->output_bus=output_bus;job->capacity=capacity;
+            job->source_index=source;job->pts=i->sources;job->flush=flush;job->output=output;job->output_bus=output_bus;job->capacity=capacity;
             job->encoded=g_byte_array_new();job->picture=true;
-            if (!wave5_snapshot(w,i,job)) {
+            if (!flush && !wave5_snapshot(w,i,job)) {
                 fprintf(stderr,"Z9_WAVE5_ENCPIC_FAIL snapshot %s\n",w->source_rejection?w->source_rejection:"");
                 wave5_job_free(job);return false;
             }
@@ -1123,7 +1312,8 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
             r[WL_W5_REG(0x1d4)]=0;r[WL_W5_REG(0x1d8)]=0;
             r[WL_W5_REG(0x1e0)]=0;
             if (i->sequence_result && !i->result) {
-                r[WL_W5_REG(0x11c)]=2;r[WL_W5_REG(0x120)]=2;
+                /* References, and sources held at once: one whole GOP group. */
+                r[WL_W5_REG(0x11c)]=2;r[WL_W5_REG(0x120)]=MAX(2,i->gop.size);
                 r[WL_W5_REG(0x16c)]=0;
                 /* Explicit virtual management reservations. The host codec
                  * owns references; these are not measured VPU/FBC sizes. */
@@ -1132,17 +1322,24 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
                 wave5_complete(w,0);
                 w->commands++;w->last_command=command;return true;
             }
+            if (i->failure) {
+                r[WL_W5_REG(0x1dc)]=0;r[WL_W5_REG(0x1d8)]=i->failure;
+                i->failure=0;i->result=false;
+                wave5_complete(w,0);
+                w->commands++;w->last_command=command;return true;
+            }
             /* Read and write pointer. For a picture split over two buffers
              * the driver takes RD..WR as its second part (ZR 40e3d548). */
             r[WL_W5_REG(0x114)]=i->ring ? wl_ring_rd(&i->bitstream) : i->output_bus;
             r[WL_W5_REG(0x118)]=i->ring ? wl_ring_wr(&i->bitstream) : i->output_bus+i->bytes;
-            r[WL_W5_REG(0x11c)]=2;r[WL_W5_REG(0x120)]=2;
+            r[WL_W5_REG(0x11c)]=2;r[WL_W5_REG(0x120)]=MAX(2,i->gop.size);
             /* Key pictures can recur after the first frame. Report the
              * actual encoded access unit, not the lifetime frame count. */
-            r[WL_W5_REG(0x124)]=i->codec_mode==3 ?
-                (i->nal_type==5 ? 0 : 1) :
+            r[WL_W5_REG(0x124)]=i->gop.size && i->recon_index>=0 ? i->pic_type :
+                i->codec_mode==3 ? (i->nal_type==5 ? 0 : 1) :
                 (i->nal_type>=16 && i->nal_type<=23 ? 0 : 1);
-            r[WL_W5_REG(0x128)]=i->pictures ? i->pictures-1 : 0;
+            /* Display position. ZR passes it on but takes its times from 154. */
+            r[WL_W5_REG(0x128)]=i->gop.size ? (uint32_t)i->result_pts : i->pictures ? i->pictures-1 : 0;
             /* Native40e59c1c explicitly recognizes HEADER_ONLY=-3. A
              * header has no reconstructed picture or consumed source. */
             r[WL_W5_REG(0x12c)]=(uint32_t)i->recon_index;
@@ -1175,6 +1372,7 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
     } else if (command==0x20 || command==0x10) {
         if (!i->created || i->result || w->pending) { return false; }
         if (w->job && w->job->instance==i) { wave5_discard_stalled(w); }
+        wave5_release_taken(w,i);
         wl_hevc_close(i->codec);i->codec=NULL;
         if (command==0x20) { memset(i,0,sizeof(*i));w->instances--; }
         wave5_complete(w,0);
@@ -1237,7 +1435,7 @@ static bool wave5_access(NikonZ9State *s,hwaddr address,uint64_t *value,unsigned
         }
         if (v) {
             wave5_discard_stalled(w);
-            for (unsigned i=0;i<WL_W5_INSTANCES;i++) { wl_hevc_close(w->instance[i].codec);wl_dec_close(w->instance[i].dec);memset(&w->instance[i],0,sizeof(w->instance[i])); }
+            for (unsigned i=0;i<WL_W5_INSTANCES;i++) { wave5_release_taken(w,&w->instance[i]);wl_hevc_close(w->instance[i].codec);wl_dec_close(w->instance[i].dec);memset(&w->instance[i],0,sizeof(w->instance[i])); }
             memset(w->regs,0,sizeof(w->regs));w->booted=false;w->sleeping=false;w->instances=0;w->resets++;
         }
         w->regs[word]=v;w->regs[WL_W5_REG(0x54)]=0;
@@ -1325,11 +1523,11 @@ static char *get_wave5_state(Object *obj,Error **errp)
         WlWave5Instance *i=&w->instance[n];
         g_string_append_printf(j,"%s{\"created\":%s,\"configured\":%s,\"is_dec\":%s,\"width\":%u,\"height\":%u,\"depth\":%u,\"pictures\":%" PRIu64 ",\"result\":%s,\"bytes\":%u,"
             "\"ring\":%s,\"ring_bus\":%u,\"ring_capacity\":%u,\"ring_written\":%u,\"ring_grants\":%u,"
-            "\"codec_mode\":%u,\"display_width\":%u,\"display_height\":%u,\"crop\":[%u,%u,%u,%u],\"fps_n\":%u,\"fps_d\":%u,\"keyframe_period\":%u}",
+            "\"codec_mode\":%u,\"display_width\":%u,\"display_height\":%u,\"crop\":[%u,%u,%u,%u],\"fps_n\":%u,\"fps_d\":%u,\"keyframe_period\":%u,\"reordered_gop\":%u,\"sources\":%" PRIu64 ",\"encode_failures\":%" PRIu64 "}",
             n ? "," : "",i->created ? "true" : "false",i->configured ? "true" : "false",i->is_dec ? "true" : "false",i->width,i->height,i->depth,i->pictures,i->result ? "true" : "false",i->bytes,
             i->ring ? "true" : "false",i->bitstream.bus,i->bitstream.size,i->bitstream.used,i->bitstream.grants,
             i->codec_mode,i->width-i->crop[0]-i->crop[2],i->height-i->crop[1]-i->crop[3],
-            i->crop[0],i->crop[1],i->crop[2],i->crop[3],i->fps_n,i->fps_d,i->keyframe_period);
+            i->crop[0],i->crop[1],i->crop[2],i->crop[3],i->fps_n,i->fps_d,i->keyframe_period,i->gop.size,i->sources,i->encode_failures);
     }
     g_string_append(j,"],\"fio_configuration\":{");
     for (unsigned n=0;n<G_N_ELEMENTS(wave5_fio_offsets);n++) {

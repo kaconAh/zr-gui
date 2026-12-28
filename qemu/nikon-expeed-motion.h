@@ -77,6 +77,31 @@ static unsigned motion_corner_score(const uint8_t *input, unsigned stride,
     return best;
 }
 
+/* Marks the pixels of one row whose score can exceed 16. Nine consecutive ring
+ * pixels contain one of every two opposite ones, so a brighter (darker) corner
+ * needs one brighter (darker) pixel in each of the eight pairs; four pairs
+ * already reject nearly everything. Never rejects a pixel scoring above 16. */
+static bool motion_corner_row(const uint8_t *restrict input, unsigned stride, unsigned y,
+                              unsigned from, unsigned to, uint8_t *restrict mark)
+{
+    const uint8_t *c = input + (size_t)y * stride;
+    const uint8_t *up = c - 3 * (size_t)stride, *down = c + 3 * (size_t)stride;
+    const uint8_t *high = c - 2 * (size_t)stride, *low = c + 2 * (size_t)stride;
+    uint8_t any = 0;
+    for (unsigned x = from; x < to; x++) {
+        int bright = c[x] + 16, dark = c[x] - 16;
+        int a = up[x], b = down[x], d = c[x + 3], e = c[x - 3];
+        int f = high[x + 2], g = low[x - 2], h = low[x + 2], i = high[x - 2];
+        uint8_t brighter = ((a > bright) | (b > bright)) & ((d > bright) | (e > bright)) &
+                           ((f > bright) | (g > bright)) & ((h > bright) | (i > bright));
+        uint8_t darker = ((a < dark) | (b < dark)) & ((d < dark) | (e < dark)) &
+                         ((f < dark) | (g < dark)) & ((h < dark) | (i < dark));
+        mark[x] = brighter | darker;
+        any |= mark[x];
+    }
+    return any;
+}
+
 /* One strong candidate per16x16 cell followed by score order and8px
  * spacing keeps the pool bounded and spread over the actual image. */
 static unsigned motion_seed(WlMotionHistory *h, const uint8_t *input)
@@ -84,8 +109,13 @@ static unsigned motion_seed(WlMotionHistory *h, const uint8_t *input)
     typedef struct { unsigned x, y, score; } Candidate;
     unsigned nx = (h->width + 15) / 16, ny = (h->height + 15) / 16;
     Candidate *cells = g_new0(Candidate, (size_t)nx * ny);
+    g_autofree uint8_t *mark = g_malloc(h->width + 1);
     for (unsigned y = 7; y + 7 < h->height; y++) {
+        if (h->width <= 14 || !motion_corner_row(input, h->stride, y, 7, h->width - 7, mark)) {
+            continue;
+        }
         for (unsigned x = 7; x + 7 < h->width; x++) {
+            if (!mark[x]) { continue; }
             unsigned score = motion_corner_score(input, h->stride, x, y);
             Candidate *cell = &cells[(y / 16) * nx + x / 16];
             if (score > 16 && score > cell->score) { *cell = (Candidate){x, y, score}; }

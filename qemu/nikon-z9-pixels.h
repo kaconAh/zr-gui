@@ -93,11 +93,6 @@ static char *get_raw_source_boundary_state(Object *obj, Error **errp)
  * padding is excluded. Source index0..2 and Y-vs-RGB selection are declared
  * functional routing, not verified physical EXPEED register semantics.
  * No raw-source screenshot or LCD destination participates in this path. */
-static unsigned raw_histogram_clip(int value)
-{
-    return value < 0 ? 0 : value > 255 ? 255 : value;
-}
-
 /* C2.00 40e27b5c packs +8 bits0..3 from cfg0xc..0xf (result planes
  * +0/+0x400/+0x800 at 15c00000) and +10 = cfg0x12 | cfg0x13<<4.
  * The stock playback RGB histogram (4081b978 mode2) programs 0x12=0,
@@ -135,35 +130,7 @@ static void raw_histogram_image(NikonZ9State *s, unsigned source, const uint8_t 
     unsigned planes=matrix ? (cfg[8/4]&7) : 7;
     int m[9];
     for (unsigned k=0;k<9;k++) { m[k]=raw_histogram_coef(cfg,k); }
-    memset(s->raw_histogram,0,sizeof(s->raw_histogram));
-    for (unsigned row=0;row<h;row++) {
-        for (unsigned col=0;col<w;col++) {
-            unsigned v=y[(size_t)row*stride+col];
-            if (luma) {
-                uint32_t *bin=&s->raw_histogram[0][v];
-                if (*bin<0xffffff) { (*bin)++; }
-            } else {
-                size_t index=(size_t)(row/(half?2:1))*stride+(col&~1u);
-                int u=uv[index]-128, cr=uv[index+1]-128;
-                unsigned rgb[3];
-                if (matrix) {
-                    for (unsigned ch=0;ch<3;ch++) {
-                        int acc=m[3*ch]*(int)v+m[3*ch+1]*u+m[3*ch+2]*cr;
-                        rgb[ch]=raw_histogram_clip((acc+128)>>8);
-                    }
-                } else {
-                    rgb[0]=raw_histogram_clip((int)v+(359*cr)/256);
-                    rgb[1]=raw_histogram_clip((int)v-(88*u+183*cr)/256);
-                    rgb[2]=raw_histogram_clip((int)v+(454*u)/256);
-                }
-                for (unsigned ch=0;ch<3;ch++) {
-                    if (!(planes&(1u<<ch))) { continue; }
-                    uint32_t *bin=&s->raw_histogram[ch][rgb[ch]];
-                    if (*bin<0xffffff) { (*bin)++; }
-                }
-            }
-        }
-    }
+    nikon_histogram(&s->pixel_cache,y,uv,w,h,stride,half,matrix,luma,planes,m,s->raw_histogram);
     s->raw_histogram_source=source;s->raw_histogram_luma=luma;
     s->raw_histogram_matrix=matrix;s->raw_histogram_planes=matrix?planes:luma?1:7;
     if (matrix && !s->raw_histogram_matrix_frames++) {
@@ -186,6 +153,18 @@ static void raw_histogram_complete(NikonZ9State *s, unsigned source)
 
 
 /* Read-only bounded gate history, retained across source STOP. */
+/* A1 +4 is mode 2 with an output mask in bits 8..14. C2.00 may start the
+ * stream with an empty mask: worker 41089a40..b78 then skips the enable
+ * (41073600), waits without a time limit for the ISP frame end (event
+ * 4116003x bit0 -> flag fb40:2000), and another task posts the mask later.
+ * The ISP therefore runs without output DMA; holding its input until the
+ * mask arrives stops both sides, e.g. VIDEO right after a photo. Playback
+ * (3801) and still conversion (3802) are other modes and stay gated. */
+static bool video_supplier_outputs_off(NikonZ9State *s)
+{
+    return (s->engine1542_config[1][1] & 0x7fff) == 2;
+}
+
 static void raw_admission_observe(NikonZ9State *s, bool primary, bool secondary,
     bool sensor_secondary, const NikonRawPixels *pixels)
 {
@@ -201,7 +180,8 @@ static void raw_admission_observe(NikonZ9State *s, bool primary, bool secondary,
     RAW_GATE(3,internal && !s->video_raw_ring_latched &&
         (s->engine1543_buffer_valid[0]&UINT64_C(0xfff0fff0fff0fff0))!=UINT64_C(0xfff0fff0fff0fff0));
     RAW_GATE(4,internal && !s->video_raw_ring_latched && video_main_armed(s) && s->video_main_valid[initial]!=0xffff);
-    RAW_GATE(5,video && s->video_receiver_before_supplier_model && !(s->engine1542_config[1][1]&0x200));
+    RAW_GATE(5,video && s->video_receiver_before_supplier_model && !(s->engine1542_config[1][1]&0x200) &&
+        !video_supplier_outputs_off(s));
     RAW_GATE(6,s->primary_stopped_source_reset_model && s->primary_reset_stage);
     RAW_GATE(7,s->primary_stopped_source_reset_model && !(s->engine150c_active&2));
     RAW_GATE(8,s->primary_stopped_source_reset_model && (s->engine_150c_init[0x18/4]&2));
@@ -267,6 +247,121 @@ static void raw_admission_json(NikonZ9State *s,GString *out)
     g_string_append(out,"]}}");
 }
 
+/* Delay of the free ISP tick: the previous fixed period or the model's clock. */
+static uint64_t raw_tick_delay(NikonZ9State *s, bool ticking)
+{
+    return s->timing_model.enabled && s->timing_model.raw.num ?
+        nikon_tm_delay(&s->timing_model.raw, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), ticking) :
+        s->raw_tick_ns;
+}
+
+/* ---- free running source (timing model src_free) ----
+ * The source clock never waits. Its inputs stand in a queue of bounded depth and
+ * leave the ISP in order, each not before its own latency has passed: in steady
+ * state one output per input, with latency / period inputs in flight. One that
+ * finds the queue full is lost, and the firmware keeps the header it took.
+ *
+ * The packet of a waiting input is made when the receiver takes it, so its
+ * picture can be newer than its source cycle. */
+static bool video_raw_primary_route(NikonZ9State *s);
+static bool photo_preview_running(NikonZ9State *s);
+static bool primary_d980_receive(NikonZ9State *s, bool single_input);
+enum { SOURCE_NONE, SOURCE_PRIMARY, SOURCE_SECONDARY, SOURCE_PHOTO };
+
+static unsigned source_route(NikonZ9State *s)
+{
+    return video_raw_primary_route(s) ? SOURCE_PRIMARY :
+        s->video_raw_transport_model && video_secondary_sensor_route(s) ? SOURCE_SECONDARY :
+        photo_preview_running(s) ? SOURCE_PHOTO : SOURCE_NONE;
+}
+
+static uint64_t source_epoch(NikonZ9State *s)
+{
+    return s->source_free_route == SOURCE_SECONDARY ? s->video_secondary_sensor_epoch :
+        s->video_raw_epoch;
+}
+
+static void source_free_event(NikonZ9State *s, const char *event, uint64_t input, uint64_t ns)
+{
+    zr_frame_event(s, event, 0, 0, 0, 0, 0, 0, s->timing_model.count, input, ns);
+}
+
+static void source_free_flush(NikonZ9State *s)
+{
+    if (s->timing_model.count) {
+        source_free_event(s, "src_flush", s->timing_model.src_inputs, 0);
+    }
+    nikon_tm_src_flush(&s->timing_model);
+}
+
+static void source_free_route_update(NikonZ9State *s)
+{
+    unsigned route = source_route(s);
+    if (route != s->source_free_route) {
+        source_free_flush(s);
+        s->source_free_route = route;
+    }
+}
+
+static void source_free_wake(NikonZ9State *s, uint64_t now)
+{
+    const NikonTmInput *head = nikon_tm_src_head(&s->timing_model);
+    if (!head || !s->source_free_retries) { return; }   /* else the ordinary tick */
+    uint64_t next = now + NIKON_SOURCE_PACING_STEP_NS;
+    if (s->timing_model.delivered && head->due_ns > next) {
+        next = head->due_ns;
+    } else {
+        s->source_free_retries--;
+    }
+    timer_mod_anticipate_ns(s->raw_pipeline_timer, next);
+}
+
+/* One source cycle, with the receiver epoch from before the cycle's own attempt. */
+static void source_free_cycle(NikonZ9State *s, uint64_t epoch)
+{
+    if (!s->source_free_route) { return; }
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool queued = nikon_tm_src_push(&s->timing_model, now, event_source_period_ns(s, 0));
+    source_free_event(s, queued ? "src_in" : "src_reject", s->timing_model.src_inputs, 0);
+    if (source_epoch(s) != epoch || s->source_free_route == SOURCE_PHOTO) {
+        nikon_tm_src_delivered(&s->timing_model);
+    }
+    s->source_free_retries = 64;
+    source_free_wake(s, now);
+}
+
+/* No output of this input yet. PHOTO starts the ISP on the input itself; a VIDEO
+ * input from before the queue may still leave without an entry. */
+static bool source_output_early(NikonZ9State *s)
+{
+    if (!source_free(s)) { return false; }
+    source_free_route_update(s);
+    const NikonTmInput *head = nikon_tm_src_head(&s->timing_model);
+    return s->source_free_route && (head ? (uint64_t)qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < head->due_ns :
+                                    s->source_free_route == SOURCE_PHOTO);
+}
+
+static void source_free_after_tick(NikonZ9State *s, uint64_t frames)
+{
+    uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (!s->source_free_route) { return; }
+    if (s->raw_pipeline_frames != frames) {
+        NikonTmInput done = nikon_tm_src_pop(&s->timing_model, now);
+        source_free_event(s, "src_out", done.seq, done.seq ? s->timing_model.src_latency_last : 0);
+        s->source_free_retries = 64;
+    }
+    if (s->source_free_route != SOURCE_PHOTO &&
+        s->timing_model.delivered < s->timing_model.count) {
+        uint64_t epoch = source_epoch(s);
+        primary_d980_receive(s, false);
+        if (source_epoch(s) != epoch) {
+            nikon_tm_src_delivered(&s->timing_model);
+            s->source_free_retries = 64;
+        }
+    }
+    source_free_wake(s, now);
+}
+
 static void raw_pipeline_frame_tick(void *opaque)
 {
     NikonZ9State *s = opaque;
@@ -282,7 +377,9 @@ static void raw_pipeline_frame_tick(void *opaque)
     if (!s->raw_pipeline_model) { return; }
     zr_scene_tick(s);
     zr_face_detect_tick(s);
-    timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 33333333);
+    timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              nikon_tf_raw_period(&s->timing_fault, raw_tick_delay(s, true)));
+    if (source_output_early(s)) { return; }
     bool internal = video && s->video_raw_transport_model;
     bool sensor_secondary=secondary_video && video_secondary_sensor_route(s);
     bool yuv_events=internal && s->video_yuv_output_events_model;
@@ -316,8 +413,10 @@ static void raw_pipeline_frame_tick(void *opaque)
 
     /* Receiver START is valid before its already configured A1 producer
      * is enabled. It grants no output transfer: keep an actual decoded or
-     * owned sensor input until the original supplier enable is submitted. */
-    if (video && s->video_receiver_before_supplier_model &&
+     * owned sensor input until the original supplier enable is submitted,
+     * unless the guest runs the ISP with all outputs off. */
+    bool outputs_off = video && s->video_receiver_before_supplier_model && video_supplier_outputs_off(s);
+    if (video && s->video_receiver_before_supplier_model && !outputs_off &&
         !(s->engine1542_config[1][4/4]&0x200)) { return; }
 
     /* Stopped-source reset profile: input clock and primary source unit
@@ -407,6 +506,9 @@ static void raw_pipeline_frame_tick(void *opaque)
         uint64_t y = ring[off] | (uint64_t)ring[off + 1] << 32;
         uint64_t uv = ring[off + 2] | (uint64_t)ring[off + 3] << 32;
         unsigned w = f[0x2c / 4], h = f[0x30 / 4], stride = b[0x38 / 4];
+        if (s->frame_trace_lv1 && ch == 1) {
+            zr_frame_event(s, "lv1_sample", 0, 0, w, h, 0, 0, 1, 0, 0);
+        }
         bool half = !(b[0xc / 4] & 0x10);
         uint64_t ybytes = (uint64_t)stride * h, uvbytes = ybytes / (half ? 2 : 1);
         if (!w || !h || ((w | h | stride) & 1) || w > 8192 || h > 4320 ||
@@ -448,6 +550,8 @@ static void raw_pipeline_frame_tick(void *opaque)
             }
         }
     }
+    uint64_t generation = video_raw_content_generation(s,pixel_source);
+    bool reuse_conversion = video_raw_conversion_cache_enabled();
     for (unsigned ch = 0; ch < 3; ch++) {
         unsigned w = widths[ch], h = heights[ch], stride = strides[ch];
         bool half = halves[ch];
@@ -458,18 +562,48 @@ static void raw_pipeline_frame_tick(void *opaque)
         uint64_t scene_epoch = pixel_source==s->raw_pixels ? s->zr_scene.epoch :
             pixel_source==s->video_secondary_sensor_pixels ? s->video_secondary_sensor_scene_epoch :
             s->video_raw_decoded_epoch;
-        if (!s->raw_pipeline_cache[ch] || s->raw_pipeline_cache_input_frame[ch]!=input_frame ||
-            s->raw_pipeline_cache_scene_epoch[ch]!=scene_epoch ||
+        unsigned rx = 0, ry = 0, rw = pixel_source->width, rh = pixel_source->height;
+        const uint32_t *ref = video && ch == 1 && video_main_armed(s) ?
+            s->engine1542_config[18] : NULL;
+        nikon_raw_lv_roi(s->engine1542_config[15 + ch], ref, pixel_source,
+                         s->raw_pixels, w, h, &rx, &ry, &rw, &rh);
+        uint32_t ev_gain = ch == 1 ? zr_ev_gain_now(s) : ZR_EV_GAIN_ONE;
+        if (!reuse_conversion || !s->raw_pipeline_cache[ch] || (ch == 1 && s->zr_ev_gain.cache_gain != ev_gain) || s->raw_pipeline_cache_input_frame[ch]!=input_frame ||
+            s->raw_pipeline_cache_scene_epoch[ch]!=generation ||
+            s->raw_pipeline_cache_secondary[ch]!=sensor_secondary ||
             s->raw_pipeline_cache_internal[ch]!=internal || s->raw_pipeline_width[ch] != w ||
             s->raw_pipeline_height[ch] != h || s->raw_pipeline_stride[ch] != stride ||
-            s->raw_pipeline_uv_half[ch] != half) {
+            s->raw_pipeline_uv_half[ch] != half ||
+            s->raw_pipeline_roi_x[ch] != rx || s->raw_pipeline_roi_y[ch] != ry ||
+            s->raw_pipeline_roi_w[ch] != rw || s->raw_pipeline_roi_h[ch] != rh) {
             g_free(s->raw_pipeline_cache[ch]);
-            s->raw_pipeline_cache[ch] = nikon_raw_pixels_yuv(pixel_source, w, h, stride, half);
+            NikonRawPixels ev_view = zr_ev_gain_view(pixel_source, ev_gain);
+            if (ch == 1) { s->zr_ev_gain.cache_gain = ev_gain; }
+            s->raw_pipeline_cache[ch] = nikon_raw_pixels_yuv_roi(&ev_view, rx, ry, rw, rh, w, h, stride, half);
             s->raw_pipeline_cache_internal[ch]=internal;
             s->raw_pipeline_cache_input_frame[ch]=input_frame;
-            s->raw_pipeline_cache_scene_epoch[ch]=scene_epoch;
+            s->raw_pipeline_cache_scene_epoch[ch]=generation;
+            s->raw_pipeline_cache_secondary[ch]=sensor_secondary;
             s->raw_pipeline_width[ch] = w; s->raw_pipeline_height[ch] = h;
             s->raw_pipeline_stride[ch] = stride; s->raw_pipeline_uv_half[ch] = half;
+            s->raw_pipeline_roi_x[ch] = rx; s->raw_pipeline_roi_y[ch] = ry;
+            s->raw_pipeline_roi_w[ch] = rw; s->raw_pipeline_roi_h[ch] = rh;
+            s->raw_pipeline_cache_misses++;
+        } else {
+            s->raw_pipeline_cache_hits++;
+        }
+        if (outputs_off && s->raw_pipeline_cache[ch]) { continue; }   /* events only, no output DMA */
+        if (s->raw_pipeline_cache[ch]) {
+            dsp_pass_advance(s);
+            shown_picture_write(s, SHOWN_BY_LV1, ys[ch], uvs[ch], h, stride, half ? 2 : 1);
+            if (s->preview_history.enabled) {
+                preview_invalidate(&s->preview_history, ys[ch], uvs[ch], h,
+                                   stride, half ? 2 : 1);
+            }
+            nikon_tm_buffer_lost(&s->timing_model, ys[ch], ybytes);
+            nikon_tm_buffer_lost(&s->timing_model, uvs[ch], uvbytes);
+            zr_frame_event(s, "writing", ys[ch], uvs[ch], w, h, stride,
+                           half ? 2 : 1, ch, input_frame, scene_epoch);
         }
         if (!s->raw_pipeline_cache[ch] ||
             address_space_write(&address_space_memory, ys[ch], MEMTXATTRS_UNSPECIFIED,
@@ -479,11 +613,18 @@ static void raw_pipeline_frame_tick(void *opaque)
             s->raw_pipeline_rejects++;
             return;
         }
+        if (s->preview_history.enabled && half) {
+            preview_publish(&s->preview_history, ys[ch], uvs[ch], w, h, stride);
+            nikon_tm_buffer_written(&s->timing_model, ys[ch], uvs[ch], h, stride);
+        }
+        zr_frame_event(s, "raw", ys[ch], uvs[ch], w, h, stride,
+                       half ? 2 : 1, ch, input_frame, scene_epoch);
         s->raw_pipeline_y[ch] = ys[ch]; s->raw_pipeline_uv[ch] = uvs[ch];
         total += ybytes + uvbytes;
     }
-    if (!video_main_commit(s,&main_plan)) { s->raw_pipeline_rejects++;return; }
-    if (main_plan.active) { total+=main_plan.surface.stored[0]+main_plan.surface.stored[1]; }
+    s->video_outputs_off_frames += outputs_off;
+    if (!outputs_off && !video_main_commit(s,&main_plan)) { s->raw_pipeline_rejects++;return; }
+    if (main_plan.active && !outputs_off) { total+=main_plan.surface.stored[0]+main_plan.surface.stored[1]; }
     if (internal && primary_video) {
         video_source_ram_frame(s, pixel_source, s->video_raw_decoded_epoch);
     }
@@ -507,6 +648,7 @@ static void raw_pipeline_frame_tick(void *opaque)
      * Bit3 follows all actual RAW-derived plane writes. W1C owns reuse and
      * continuous mode retains its request. Physical line timing unverified. */
     if (s->raw_pipeline_1514_completion_model) {
+        lv_flag_event(s, 0);
         s->engine151_pending[isp] |= 8;
         s->raw_pipeline_1514_completions += !video;
         engine151_update_irq(s, isp);
@@ -639,12 +781,40 @@ static void raw_pipeline_frame_tick(void *opaque)
  * frame waits, retry after 1 ms instead of 33 ms (bounded per input).
  * Admission rules are unchanged; only the lab tick spacing differs. */
 static bool primary_d980_receive(NikonZ9State *s, bool single_input);
+/* PHOTO live view: the ISP is started on the sensor input itself (C0 owns the
+ * outputs, no RAW receiver in between) and its source runs. Same submissions as
+ * raw_pipeline_frame_tick asks for. */
+static bool photo_preview_running(NikonZ9State *s)
+{
+    return s->raw_pipeline_model && s->raw_pixels && !video_raw_descriptor(s) &&
+        !(s->engine151_video_stream_model && s->engine151_active[0] &&
+          (s->engine151_latched[0][0x200/4]&~0x10000u)==1) && !video_secondary_isp_ready(s) &&
+        s->engine1543_active[0] && !s->engine1543_held[0] && s->engine151_active[1] &&
+        s->engine1518[2].config[0x30/4] && !s->primary_reset_stage &&
+        (s->engine150c_active&2) && !(s->engine_150c_init[0x18/4]&2) &&
+        !(s->engine150c_stop_requested&2);
+}
 static void raw_pipeline_tick(void *opaque)
 {
     NikonZ9State *s = opaque;
     uint64_t frames = s->raw_pipeline_frames;
     uint64_t refills = s->raw_pipeline_refill_requests;
     raw_pipeline_frame_tick(opaque);
+    if (source_free(s)) {
+        source_free_after_tick(s, frames);
+        return;
+    }
+    if (s->source_pacing.output_owed) {
+        if (s->raw_pipeline_frames != frames) {
+            s->source_pacing.output_owed = false;
+        } else if (s->source_pacing.output_retries) {
+            /* refill request or an interrupt not yet taken: this cycle's output follows */
+            s->source_pacing.output_retries--;
+            timer_mod_anticipate_ns(s->raw_pipeline_timer,
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NIKON_SOURCE_PACING_STEP_NS);
+            return;
+        }
+    }
     if (!s->raw_pipeline_model || !s->raw_pipeline_prompt_retry_model) { return; }
     /* P11 (zr-photo-capture-model): in PHOTO live view the separate refill
      * IRQ at row 3 used a whole 33 ms tick, so only 4 outputs per 5 source
@@ -680,7 +850,12 @@ static void raw_pipeline_tick(void *opaque)
             s->raw_pipeline_prompt_seen_epoch=s->video_secondary_sensor_epoch;
         }
     }
-    bool waiting = s->video_raw_frame_ready || s->video_secondary_sensor_ready ||
+    /* A secondary VIDEO input may still be queued after the ISP switches
+     * to PHOTO. Only its own route can consume it. Retrying every 1 ms
+     * on that stale input produces spurious PHOTO frames, each restarting
+     * the 5 ms PDAF readout timer before it can fire. */
+    bool waiting = s->video_raw_frame_ready ||
+        (s->video_secondary_sensor_ready && video_secondary_sensor_route(s)) ||
         s->raw_pipeline_prompt_owed;
     if (!waiting) { s->raw_pipeline_prompt_retries_left = 64; return; }
     if (s->raw_pipeline_frames != frames) { s->raw_pipeline_prompt_retries_left = 64; }
@@ -688,6 +863,18 @@ static void raw_pipeline_tick(void *opaque)
         s->raw_pipeline_prompt_retries_left--;s->raw_pipeline_prompt_retries++;
         timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
     }
+}
+
+static bool get_raw_source_pacing_model(Object *obj, Error **errp)
+{ return NIKON_Z9_LAB(obj)->source_pacing.enabled; }
+static void set_raw_source_pacing_model(Object *obj, bool value, Error **errp)
+{ NIKON_Z9_LAB(obj)->source_pacing.enabled = value; }
+static char *get_raw_source_pacing_state(Object *obj, Error **errp)
+{
+    NikonSourcePacing *p=&NIKON_Z9_LAB(obj)->source_pacing;
+    return g_strdup_printf("{\"enabled\":%s,\"holding\":%s,\"holds\":%" PRIu64
+        ",\"steps\":%" PRIu64 ",\"timeouts\":%" PRIu64 "}",p->enabled?"true":"false",
+        p->holding?"true":"false",p->holds,p->steps,p->timeouts);
 }
 
 static bool get_encoder_source_backpressure_model(Object *obj, Error **errp)
@@ -738,19 +925,33 @@ static char *get_raw_pipeline_state(Object *obj, Error **errp)
         ",\"bytes\":%" PRIu64 ",\"rejects\":%" PRIu64 ",\"next_row\":%u,"
         "\"primary_pending\":%u,\"primary_events\":%" PRIu64 ",\"primary_acks\":%" PRIu64 ","
         "\"bank\":%u,\"wait_bank\":%s,\"batches\":%" PRIu64 ",\"repeated_batches\":%" PRIu64 ","
+        "\"outputs_off_frames\":%" PRIu64 ",\"cache_hits\":%" PRIu64 ",\"cache_misses\":%" PRIu64 ","
         "\"input_sha256\":\"%s\",\"camera_acceptance\":false,\"outputs\":[",
         s->raw_pipeline_model ? "true" : "false", s->raw_pipeline_frames,
         s->raw_pipeline_bytes, s->raw_pipeline_rejects, s->raw_pipeline_row,
         s->raw_primary_pending, s->raw_primary_events, s->raw_primary_acks,
         s->raw_pipeline_bank, s->raw_pipeline_wait_bank ? "true" : "false", s->raw_pipeline_batches,
-        s->raw_pipeline_repeated_batches,
+        s->raw_pipeline_repeated_batches, s->video_outputs_off_frames,
+        s->raw_pipeline_cache_hits, s->raw_pipeline_cache_misses,
         s->statistics_raw_sha256 ? s->statistics_raw_sha256 : "");
     for (unsigned ch = 0; ch < 3; ch++) {
         g_string_append_printf(out, "%s{\"width\":%u,\"height\":%u,\"stride\":%u,"
-            "\"y\":%" PRIu64 ",\"uv\":%" PRIu64 ",\"format\":\"%s\"}",
+            "\"y\":%" PRIu64 ",\"uv\":%" PRIu64 ",\"format\":\"%s\","
+            "\"roi\":[%u,%u,%u,%u]}",
             ch ? "," : "", s->raw_pipeline_width[ch], s->raw_pipeline_height[ch],
             s->raw_pipeline_stride[ch], s->raw_pipeline_y[ch], s->raw_pipeline_uv[ch],
-            s->raw_pipeline_uv_half[ch] ? "NV12" : "NV16");
+            s->raw_pipeline_uv_half[ch] ? "NV12" : "NV16",
+            s->raw_pipeline_roi_x[ch], s->raw_pipeline_roi_y[ch],
+            s->raw_pipeline_roi_w[ch], s->raw_pipeline_roi_h[ch]);
+    }
+    /* Live register words, distinct from the last rendered Bayer ROI. */
+    g_string_append(out, "],\"scalers\":[");
+    for (unsigned ch = 0; ch < 4; ch++) {
+        g_string_append(out, ch ? ",[" : "[");
+        for (unsigned i = 0; i < 16; i++) {
+            g_string_append_printf(out, "%s%u", i ? "," : "", s->engine1542_config[15 + ch][i]);
+        }
+        g_string_append_c(out, ']');
     }
     g_string_append_printf(out,"],\"video_stream_enabled\":%s,\"video_frames\":%" PRIu64 ",\"video_isp_acks\":%" PRIu64 ",\"video_source_acks\":%" PRIu64 ",\"video_isp_pending\":%u,\"video_source_pending\":%u,\"scope\":\"functional streamed Bayer, simplified ISP, checked RAM outputs and original IRQ ownership; physical sensor protocol and movie encoding unproved\"}",
         s->engine151_video_stream_model ? "true" : "false",s->raw_pipeline_video_frames,

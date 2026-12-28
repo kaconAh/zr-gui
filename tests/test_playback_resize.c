@@ -10,7 +10,13 @@
 #include <string.h>
 
 #define MiB (1024u * 1024u)
+#define MIN(a,b) ((a) < (b) ? (a) : (b))
 #define MAX(a,b) ((a) > (b) ? (a) : (b))
+#define G_N_ELEMENTS(a) (sizeof(a) / sizeof((a)[0]))
+#define CLAMP(x, l, h) ((x) < (l) ? (l) : MIN(x, h))
+static unsigned lduw_le_p(const uint8_t *p) { return p[0] | p[1] << 8; }
+#include "../qemu/nikon-preview-lut.h"
+#include "../qemu/nikon-timing-model.h"
 #define BASE UINT64_C(0x800000000)
 #define OUT (BASE + 16 * MiB)
 enum { W = 1280, H = 720, Y = W * H, SLOT = 0x151800, CANARY = 0xa5 };
@@ -20,10 +26,20 @@ static size_t written;
 static unsigned irqs;
 
 typedef struct {
+    WlRawHistory preview_history;
+    NikonTimingModel timing_model;
     uint32_t engine1542_config[22][24], engine1542_pending[22];
     unsigned engine1542_playback_histograms, engine1542_playback_jobs, raw_histogram_planes;
+    unsigned scan_period_ns;
+    bool scan_period_fixed;
+    int64_t playback_movie_ns;
+    uint64_t playback_movie_jobs;
     bool engine1542_playback_disabled, engine1543_active[2], capture_nv16_requested;
 } NikonZ9State;
+
+enum { QEMU_CLOCK_VIRTUAL };
+static int64_t now = 1000;
+static int64_t qemu_clock_get_ns(int clock) { (void)clock; return now; }
 
 static void release(uint8_t **p) { free(*p); }
 #define g_autofree __attribute__((cleanup(release)))
@@ -72,6 +88,10 @@ static unsigned capture_nv16_coordinate(const uint32_t *f, unsigned x, bool vert
     return ((phase + x * scale) << f[8]) >> 14;
 }
 
+/* Their effect is tested in test_preview_writers.c. */
+enum { SHOWN_BY_LV1 };
+#define dsp_pass_advance(s) ((void)(s))
+#define shown_picture_write(...) ((void)0)
 #include "../qemu/nikon-expeed-playback-resize.h"
 
 static void planes(uint32_t *cfg, uint64_t start, unsigned width, unsigned height)
@@ -87,7 +107,8 @@ static void planes(uint32_t *cfg, uint64_t start, unsigned width, unsigned heigh
 static void check(unsigned width, unsigned height, bool nv12, unsigned f4,
                   unsigned b4, unsigned uv_rows)
 {
-    NikonZ9State s = {0};
+    NikonZ9State s = {.scan_period_ns = 33333333};
+    assert(playback_scan_period(&s) == 33333333);
     uint32_t *a = s.engine1542_config[1], *b = s.engine1542_config[7];
     uint32_t *f = s.engine1542_config[19];
     a[3] = nv12 ? 0x31000010 : 0x71000010;
@@ -108,9 +129,27 @@ static void check(unsigned width, unsigned height, bool nv12, unsigned f4,
     }
     memset(dst, CANARY, SLOT + Y);
     written = irqs = 0;
+    /* A previous live frame, a chroma-only alias and the next slot. */
+    WlRawHistory *hist = &s.preview_history;
+    hist->enabled = true;
+    preview_publish(hist, OUT, OUT + Y, W, H, W);
+    preview_publish(hist, BASE, OUT + Y + W * uv_rows - 2, 2, 2, 2);
+    preview_publish(hist, OUT + Y + W * uv_rows, OUT + Y + W * uv_rows + Y, W, H, W);
     assert(playback_resize_transfer(&s, 0x1001)); /* A1 -> B4 only */
+    assert(!hist->writes[0].id && !hist->writes[1].id && hist->writes[2].id == 3);
+    assert(hist->serial == 3); /* PLAY must not publish a new LUT candidate. */
     assert(irqs == 1 && s.engine1542_playback_jobs == 1);
     assert(s.engine1542_config[1][1] == 0x1001);
+    /* The LCD must read a slot before the next picture tick of a 59.94p clip. */
+    bool movie = nv12 && f4 == 2 && b4 == 0x11000000;
+    assert(playback_scan_period(&s) == (movie ? 16666667u : 33333333u));
+    now += 200 * 1000000; /* the camera fills its ring first, then pauses */
+    assert(playback_scan_period(&s) == (movie ? 16666667u : 33333333u));
+    s.scan_period_fixed = true;
+    assert(playback_scan_period(&s) == 33333333);
+    s.scan_period_fixed = false;
+    now += 400 * 1000000; /* stopped or paused */
+    assert(playback_scan_period(&s) == 33333333);
     if (uv_rows == H / 2) {
         size_t changed = 0;
         for (unsigned i = 0; i < Y; i++) {
@@ -134,6 +173,19 @@ static void check(unsigned width, unsigned height, bool nv12, unsigned f4,
             unsigned sx = (x * width / W) & ~1u;
             assert(!memcmp(dst + Y + r * W + x, ram + src_y + sy * width + sx, 2));
         }
+    }
+    if (nv12 && f4 == 0) {
+        /* UV pitch differs from Y. Preserve data fully within row padding,
+         * invalidate the very last written chroma pair, even on a seek. */
+        b[15] = W + 64;
+        uint64_t uv = OUT + Y;
+        uint64_t tail = uv + (uint64_t)(uv_rows - 1) * b[15] + W;
+        preview_publish(hist, uv + W, uv + W + 4, 2, 2, 2);
+        preview_publish(hist, tail - 2, BASE, 2, 2, 2);
+        s.engine1542_pending[1] = 0;
+        assert(playback_resize_transfer(&s, 0x1001));
+        assert(hist->writes[3].id == 4 && !hist->writes[4].id);
+        assert(!hist->writes[2].id && hist->serial == 5);
     }
 }
 

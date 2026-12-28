@@ -126,26 +126,44 @@ static void capture_nv16_zoom_try(NikonZ9State *s)
     }
     /* The same job also feeds the live preview outputs B0..B2 (observed:
      * 640x480, LCD 1200x800 and 1920x1080 from a centred 2400x1600 crop) into
-     * the C0 ring rows; the display then scans B1. Row choice: every row of
-     * both banks that holds a valid address pair (functional assumption). */
+     * the selected C0 ring bank; the display then scans B1. Only the selected
+     * bank (C0+0x8 bit 0) is active—writing the unselected bank would clobber
+     * stale pre-zoom ring buffers still owned by DSP LUT or LCD scanout.
+     * Track preview_history, timing_model, and frame trace events identically
+     * to raw_pipeline_frame_tick() so DSP 0x26 LUT generation matching works
+     * during standby zoom without muting any genuine LUT-skip detection. */
     unsigned previews = 0;
+    const uint32_t *ring = s->engine1542_config[10];
+    unsigned bank = ring[2] & 1;
     for (unsigned ch = 0; ok && ch < 3; ch++) {
         const uint32_t *b = s->engine1542_config[3 + ch], *f = s->engine1542_config[15 + ch];
         unsigned ow = f[0x2c / 4], oh = f[0x30 / 4], pitch = b[0x38 / 4];
         bool half = !(b[0xc / 4] & 0x10);
         if (!f[0] || b[0x10 / 4] != 1 || !ow || !oh || (ow & 1) || pitch < ow || pitch > 8192) { continue; }
         uint64_t ybytes = (uint64_t)pitch * oh, uvbytes = half ? ybytes / 2 : ybytes;
-        for (unsigned bank = 0; bank < 2; bank++) {
-            for (unsigned row = 0; row < 4; row++) {
-                const uint32_t *ring = s->engine1542_config[10];
-                unsigned off = (0x210 + bank * 0x200 + row * 0x80 + ch * 0x10) / 4;
-                uint64_t ey = ring[off] | (uint64_t)ring[off + 1] << 32;
-                uint64_t euv = ring[off + 2] | (uint64_t)ring[off + 3] << 32;
-                uint64_t py, puv;
-                if (!ey || !euv || !raw_pipeline_address(s, ey, ybytes, &py) ||
-                    !raw_pipeline_address(s, euv, uvbytes, &puv) ||
-                    !(py + ybytes <= puv || puv + uvbytes <= py)) { continue; }
-                if (capture_nv16_zoom_output(input, plane, w, h, stride, f, py, puv, pitch, false, half)) { previews++; }
+        for (unsigned row = 0; row < 4; row++) {
+            unsigned off = (0x210 + bank * 0x200 + row * 0x80 + ch * 0x10) / 4;
+            uint64_t ey = ring[off] | (uint64_t)ring[off + 1] << 32;
+            uint64_t euv = ring[off + 2] | (uint64_t)ring[off + 3] << 32;
+            uint64_t py, puv;
+            if (!ey || !euv || !raw_pipeline_address(s, ey, ybytes, &py) ||
+                !raw_pipeline_address(s, euv, uvbytes, &puv) ||
+                !(py + ybytes <= puv || puv + uvbytes <= py)) { continue; }
+            dsp_pass_advance(s);
+            shown_picture_write(s, SHOWN_BY_LV1, py, puv, oh, pitch, half ? 2 : 1);
+            if (s->preview_history.enabled) {
+                preview_invalidate(&s->preview_history, py, puv, oh, pitch, half ? 2 : 1);
+            }
+            nikon_tm_buffer_lost(&s->timing_model, py, ybytes);
+            nikon_tm_buffer_lost(&s->timing_model, puv, uvbytes);
+            zr_frame_event(s, "writing", py, puv, ow, oh, pitch, half ? 2 : 1, ch, 0, 0);
+            if (capture_nv16_zoom_output(input, plane, w, h, stride, f, py, puv, pitch, false, half)) {
+                if (s->preview_history.enabled && half) {
+                    preview_publish(&s->preview_history, py, puv, ow, oh, pitch);
+                    nikon_tm_buffer_written(&s->timing_model, py, puv, oh, pitch);
+                }
+                zr_frame_event(s, "raw", py, puv, ow, oh, pitch, half ? 2 : 1, ch, 0, 0);
+                previews++;
             }
         }
     }

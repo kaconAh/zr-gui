@@ -9,17 +9,19 @@ Rules of this module:
   * Unknown is None, never 0. A value that is present and zero stays zero.
   * Every value names its source (box / tag / directory field) and, for times, the precision
     and whether the time zone is known.
-  * Nothing is guessed and nothing is paired here.
+  * Nothing is guessed and nothing is paired here. Pairing: zrui/pbx_bridge.py.
   * All sizes and counts in a file are untrusted: each read is bounded, each loop has a limit.
 """
 import argparse
 import calendar
 import hashlib
 import json
+import os
 import re
 import struct
 import sys
 import time
+from array import array
 from math import gcd
 from pathlib import Path
 
@@ -110,20 +112,47 @@ class CardFile:
     def __init__(self, card, entry):
         self.card, self.entry = card, entry
         self.size, self.valid = entry["bytes"], min(entry["valid_bytes"], entry["bytes"])
-        self._chain = [entry["first_cluster"]]
-        self._seen = {entry["first_cluster"]}
+        self._chain = array("I")
+        self._seen = {}  # One byte per cluster in each visited FAT page
 
     def _cluster(self, index):
         c = self.card
         if self.entry["contiguous"]:
             return c.check_cluster(self.entry["first_cluster"] + index)
-        while len(self._chain) <= index:
-            nxt = c.fat_next(self._chain[-1])
-            if nxt in self._seen:
-                raise FormatError("cyclic cluster chain")
-            self._seen.add(nxt)
-            self._chain.append(nxt)
-        return c.check_cluster(self._chain[index])
+        chain = self._chain
+        if index < len(chain):
+            return chain[index]
+        current = c.fat_next(chain[-1]) if chain else self.entry["first_cluster"]
+        while True:
+            page = c.fat_page(current)
+            base = current & ~1023
+            start, end = max(2, base), min(c.count + 2, base + len(page))
+            if base not in self._seen:
+                self._seen[base] = bytearray(len(page))
+            seen = self._seen[base]
+            # Large recordings have consecutive runs even with the FAT enabled.
+            # Validate every link and check for cycles before appending a run.
+            count = min(index + 1 - len(chain), end - current)
+            slot = current - base
+            if count > 32 and page[slot:slot + count - 1] == array("I", range(current + 1, current + count)):
+                if 1 in seen[slot:slot + count]:
+                    raise FormatError("cyclic cluster chain")
+                seen[slot:slot + count] = b"\1" * count
+                chain.append(current)
+                chain.extend(page[slot:slot + count - 1])
+                if len(chain) > index:
+                    return chain[index]
+                current = page[slot + count - 1]
+                continue
+            while start <= current < end:
+                slot = current - base
+                if seen[slot]:
+                    raise FormatError("cyclic cluster chain")
+                seen[slot] = 1
+                chain.append(current)
+                if len(chain) > index:
+                    return current
+                current = page[slot]
 
     def read_at(self, off, n):
         if off < 0 or n < 0 or off + n > self.valid:
@@ -150,7 +179,7 @@ class Card:
     """Read-only view of an exFAT card image. One bad directory entry does not hide the rest;
     such findings are in .problems."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, walk=True):
         self.path = Path(path)
         if not self.path.is_file():
             raise FormatError("regular card image required")
@@ -175,7 +204,8 @@ class Card:
             self.problems = []
             self.entries = []
             self._fat_pages = {}
-            self._walk()
+            if walk:  # card_clips has already read and validated a stricter directory
+                self._walk()
         except BaseException:
             self.f.close()
             raise
@@ -206,14 +236,20 @@ class Card:
     def read_cluster(self, c, inside, n):
         return self._read(self.heap + (self.check_cluster(c) - 2) * self.cluster + inside, n)
 
-    def fat_next(self, c):
-        page, at = divmod(self.check_cluster(c) * 4, 4096)
+    def fat_page(self, c):
+        page = self.check_cluster(c) // 1024
         if page not in self._fat_pages:
             if len(self._fat_pages) >= 1024:
                 self._fat_pages.clear()
             n = min(4096, self.fat_sectors * self.sector - page * 4096)
-            self._fat_pages[page] = self._read(self.fat * self.sector + page * 4096, n)
-        return self.check_cluster(struct.unpack_from("<I", self._fat_pages[page], at)[0])
+            values = array("I", self._read(self.fat * self.sector + page * 4096, n))
+            if sys.byteorder != "little":
+                values.byteswap()
+            self._fat_pages[page] = values
+        return self._fat_pages[page]
+
+    def fat_next(self, c):
+        return self.check_cluster(self.fat_page(c)[c % 1024])
 
     def _directory_bytes(self, first, length, contiguous):
         """Bytes of a directory up to its end marker."""
@@ -549,7 +585,7 @@ def video_meta(r, row):
             cur = {"boxes": {}}
             tracks.append(cur)
         elif path.startswith("/moov/trak/") and cur is not None:
-            if not cut:
+            if not cut and (leaf != "hdlr" or path == "/moov/trak/mdia/hdlr"):
                 cur["boxes"].setdefault(leaf, (off, size))
         elif path.startswith("/moov/udta/NCDT/"):
             if not cut:
@@ -920,21 +956,29 @@ def _order(row):
     return row["path"].upper(), row["path"]
 
 
+def card_identity(st):
+    """Compare both name and open file at the start and end of a read."""
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def scan_card(image, slot):
     """{'slot', 'state': 'ok'|'missing'|'error', 'volume', 'files': [...], 'problems': [...]}"""
     out = {"slot": slot, "state": "missing", "volume": None, "files": [], "problems": []}
     if image is None or not Path(image).exists():
         return out
     try:
+        stamp = card_identity(Path(image).stat())
         with Card(image) as card:
             out["state"] = "ok"
             out["volume"] = volume = {"serial": card.serial, "label": card.label}
             out["problems"] = card.problems[:64]
             rows = [file_meta(card.open(e), e["path"], slot, volume, e["times"])
                     for e in card.entries if not e["directory"] and media_kind(e["path"])]
+            if card_identity(os.fstat(card.f.fileno())) != stamp or card_identity(card.path.stat()) != stamp:
+                raise FormatError("card changed during metadata scan")
             out["files"] = sorted(rows, key=_order)
     except (FormatError, OSError) as e:
-        out.update(state="error", files=[], problems=[str(e)])
+        out.update(state="error", files=[], volume=None, problems=[str(e)])
     return out
 
 

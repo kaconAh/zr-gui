@@ -125,6 +125,64 @@ class MenuTabTest(unittest.TestCase):
         c._move.assert_called_once()
 
 
+class EnabledRowTest(unittest.TestCase):
+    def check_row(self, bright, caption, rows=(1,), *, stable=True, seq=1, dim_until=0):
+        rgb = bytearray(W * H * 3)
+        for row in rows:
+            start = (144 + 96 * row) * W
+            for x in range(180, 1170):
+                fill = (148, 129, 46) if x < dim_until else (246, 215, 80)
+                rgb[3*(start+x):3*(start+x+1)] = bytes(fill)
+            for i, x in enumerate(range(1170, 1190, 2)):
+                color = (246, 215, 80) if i < bright else (148, 129, 46)
+                rgb[3*(start+x):3*(start+x+1)] = bytes(color)
+            rgb[3*(start+600):3*(start+601)] = bytes(caption)
+        camera = Mock()
+        camera.wait_stable.return_value = {"row": 1, "stable": stable, "frame_seq": 1}
+        camera._frame.return_value = (seq, bytes(rgb))
+        camera._need.side_effect = lambda *args: AIControl._need(camera, *args)
+        return AIControl.expect_enabled(camera)
+
+    def test_separate_focus_buttons_and_full_width_list(self):
+        from ai_control import menu_state
+        for spans, expected in (
+                ([(338, 628), (952, 1242)], False),
+                ([(0, 1280)], True),
+                ([(0, 568), (744, 1280)], True)):  # 11 dark caption samples
+            with self.subTest(spans=spans):
+                rgb = bytearray(W * H * 3)
+                for x0, x1 in spans:
+                    for y in range(310, 380):
+                        rgb[3*(W*y+x0):3*(W*y+x1)] = bytes((250, 238, 41)) * (x1-x0)
+                data = bytes(rgb)
+                state = dict(menu_state(data), stable=True, frame_seq=1)
+                self.assertEqual(state["row"], 2)
+                camera = Mock()
+                camera.wait_stable.return_value = state
+                camera._frame.return_value = (1, data)
+                camera._need.side_effect = lambda *args: AIControl._need(camera, *args)
+                if expected:
+                    self.assertIs(AIControl.expect_enabled(camera), state)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        AIControl.expect_enabled(camera)
+
+    def test_reject_timeout_new_frame_and_partial_row(self):
+        for args in (dict(stable=False), dict(seq=2), dict(dim_until=1170)):
+            with self.subTest(args=args), self.assertRaises(RuntimeError):
+                self.check_row(10, (0, 0, 0), **args)
+
+    def test_caption_edge_and_black_glyph(self):
+        for caption in ((148, 129, 46), (0, 0, 0)):
+            self.assertEqual(self.check_row(10, caption), {"row": 1, "stable": True, "frame_seq": 1})
+        self.assertEqual(self.check_row(8, (0, 0, 0)), {"row": 1, "stable": True, "frame_seq": 1})
+
+    def test_reject_dim_missing_ambiguous_or_moved_highlight(self):
+        for bright, rows in ((0, (1,)), (7, (1,)), (10, ()), (10, (1, 2)), (10, (2,))):
+            with self.subTest(bright=bright, rows=rows), self.assertRaises(RuntimeError):
+                self.check_row(bright, (246, 215, 80), rows)
+
+
 class AudioMenuTest(unittest.TestCase):
     def test_pillarboxed_audio_is_not_my_menu(self):
         from ai_control import menu_state

@@ -40,6 +40,8 @@ constexpr int kSubBandsPerPrecinct = 26;
 struct PictureHeader;
 
 void set_active_picture_header(const PictureHeader* ph);
+// The header of this thread; a helper thread has to be given it.
+const PictureHeader* active_picture_header();
 
 // Look up the 26-entry GTLI array for the given (Bp, Br) combination.
 // Returns a pointer to 26 uint8_t values (each in 0..15), or nullptr if

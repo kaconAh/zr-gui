@@ -44,6 +44,22 @@ class SdFaultTest(unittest.TestCase):
             m = ZRNativeMachine("qemu", self.root, card_inserted=False)
             return m, m._build_argv(self.root)[0]
 
+    def test_sd_only_and_cfexpress_reinsert(self):
+        machine, sd = self.machine()
+        opts = sd[sd.index("-M") + 1].split(",")
+        self.assertIn("zr-sd-card=on", opts)
+        self.assertIn("pcie-empty-fixture=on", opts)
+        self.assertFalse(any(arg.startswith("nvme,") for arg in sd))
+        deps = {"pcie-link-diagnostic-mask", "pcie-dbi-model", "pcie-intx-model",
+                "pcie-ram-dma-input", "pcie-image-ram-dma-input"}
+        self.assertFalse(deps.intersection(opt.partition("=")[0] for opt in opts))
+        machine.card_inserted = True
+        machine.card_path.touch()
+        dual = machine._build_argv(self.root)[0]
+        self.assertTrue(any(arg.startswith("nvme,") for arg in dual))
+        self.assertIn("pcie-dbi-model=on", dual[dual.index("-M") + 1])
+        self.assertIn("zr-sd-card=on", dual[dual.index("-M") + 1])
+
     def test_argv_only_changes_when_enabled(self):
         _, off = self.machine()
         _, zero = self.machine(ZRUI_SD_FAULT="0")

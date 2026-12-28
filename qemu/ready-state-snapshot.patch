@@ -1,0 +1,275 @@
+--- a/hw/nvme/ctrl.c
++++ b/hw/nvme/ctrl.c
+@@ -208,6 +208,7 @@
+ #include "hw/pci/pcie_sriov.h"
+ #include "system/spdm-socket.h"
+ #include "migration/vmstate.h"
++#include "migration/qemu-file-types.h"
+ 
+ #include "nvme.h"
+ #include "dif.h"
+@@ -9504,9 +9505,198 @@
+     return pci_default_read_config(dev, address, len);
+ }
+ 
++/*
++ * State of an idle controller: registers, queues and the parked asynchronous event requests.
++ * The save refuses while any other request is under way. Not covered, and refused where it can
++ * be seen: zoned namespaces, SR-IOV, CMB/PMR, shadow doorbells. The image is not part of it.
++ */
++#define NVME_SNAP_QUEUES 64
++
++typedef struct NvmeSnapQueue {
++    uint32_t sq, cq;
++    uint32_t sq_head, sq_tail, sq_size, sq_cqid;
++    uint32_t cq_head, cq_tail, cq_size, cq_vector, cq_irq_enabled, cq_phase;
++    uint64_t sq_dma, cq_dma;
++} NvmeSnapQueue;
++
++typedef struct NvmeSnap {
++    NvmeBar bar;
++    uint32_t started, qs_created, irq_status, aer_mask, temperature, smart_critical_warning;
++    int32_t cq_pending;
++    uint64_t host_timestamp, timestamp_set_qemu_clock_ms, starttime_ms;
++    uint32_t err_rec, async_config, dmrsl, dn, aers;
++    uint16_t temp_thresh_hi, temp_thresh_low;
++    NvmeHostBehaviorSupport hbs;
++    NvmeCmd aer[256];
++    NvmeSnapQueue queue[NVME_SNAP_QUEUES + 1];
++} NvmeSnap;
++
++static int nvme_snap_put(QEMUFile *f, void *pv, size_t size,
++                         const VMStateField *field, JSONWriter *vmdesc)
++{
++    NvmeCtrl *n = pv;
++    g_autofree NvmeSnap *z = g_new0(NvmeSnap, 1);
++    NvmeNamespace *ns = &n->namespace;
++    const char *busy = NULL;
++
++    if (n->dbbuf_enabled || n->cmb.buf || n->pmr.dev || n->nr_sec_ctrls || n->spdm_socket > 0 ||
++        ns->params.zoned) {
++        busy = "a feature without saved state is in use";
++    } else if (n->conf_ioqpairs > NVME_SNAP_QUEUES || !QTAILQ_EMPTY(&n->aer_queue)) {
++        busy = "events or too many queues";
++    }
++    z->bar = n->bar;
++    z->started = n->cq[0] != NULL;
++    z->qs_created = n->qs_created;
++    z->irq_status = n->irq_status;
++    z->aer_mask = n->aer_mask;
++    z->temperature = n->temperature;
++    z->smart_critical_warning = n->smart_critical_warning;
++    z->cq_pending = n->cq_pending;
++    z->host_timestamp = n->host_timestamp;
++    z->timestamp_set_qemu_clock_ms = n->timestamp_set_qemu_clock_ms;
++    z->starttime_ms = n->starttime_ms;
++    z->err_rec = ns->features.err_rec;
++    z->async_config = n->features.async_config;
++    z->temp_thresh_hi = n->features.temp_thresh_hi;
++    z->temp_thresh_low = n->features.temp_thresh_low;
++    z->hbs = n->features.hbs;
++    z->dmrsl = n->dmrsl;
++    z->dn = n->dn;
++    z->aers = n->outstanding_aers;
++    for (unsigned i = 0; i < z->aers; i++) {
++        z->aer[i] = n->aer_reqs[i]->cmd;
++    }
++    for (unsigned i = 0; !busy && i <= n->conf_ioqpairs; i++) {
++        NvmeSnapQueue *q = &z->queue[i];
++        NvmeSQueue *sq = n->sq[i];
++        NvmeCQueue *cq = n->cq[i];
++        NvmeRequest *req;
++        unsigned out = 0;
++
++        if (cq) {
++            q->cq = 1;
++            q->cq_head = cq->head; q->cq_tail = cq->tail; q->cq_size = cq->size;
++            q->cq_vector = cq->vector; q->cq_irq_enabled = cq->irq_enabled;
++            q->cq_phase = cq->phase; q->cq_dma = cq->dma_addr;
++            if (!QTAILQ_EMPTY(&cq->req_list)) { busy = "completions are pending"; }
++        }
++        if (sq) {
++            q->sq = 1;
++            q->sq_head = sq->head; q->sq_tail = sq->tail; q->sq_size = sq->size;
++            q->sq_cqid = sq->cqid; q->sq_dma = sq->dma_addr;
++            QTAILQ_FOREACH(req, &sq->out_req_list, entry) { out++; }
++            if (out != (i ? 0 : z->aers)) { busy = "requests are under way"; }
++        }
++    }
++    if (busy) {
++        error_report("nvme state not saved: %s", busy);
++        return -EBUSY;
++    }
++    qemu_put_buffer(f, (uint8_t *)z, sizeof(*z));
++    return 0;
++}
++
++static int nvme_snap_get(QEMUFile *f, void *pv, size_t size,
++                         const VMStateField *field)
++{
++    NvmeCtrl *n = pv;
++    g_autofree NvmeSnap *z = g_new0(NvmeSnap, 1);
++
++    if (qemu_get_buffer(f, (uint8_t *)z, sizeof(*z)) != sizeof(*z) || n->cq[0]) {
++        return -EINVAL;
++    }
++    n->bar = z->bar;
++    if (z->started) {
++        /* Page size, admin queues and namespaces as at the guest's own enable. */
++        if (nvme_start_ctrl(n)) {
++            return -EINVAL;
++        }
++        for (unsigned i = 1; i <= NVME_SNAP_QUEUES; i++) {
++            NvmeSnapQueue *q = &z->queue[i];
++            if (q->cq) {
++                if (i > n->conf_ioqpairs || q->cq_vector >= n->conf_msix_qsize) { return -EINVAL; }
++                nvme_init_cq(g_new0(NvmeCQueue, 1), n, q->cq_dma, i, q->cq_vector,
++                             q->cq_size, q->cq_irq_enabled);
++            }
++        }
++        for (unsigned i = 1; i <= NVME_SNAP_QUEUES; i++) {
++            NvmeSnapQueue *q = &z->queue[i];
++            if (q->sq) {
++                if (i > n->conf_ioqpairs || q->sq_cqid > n->conf_ioqpairs || !n->cq[q->sq_cqid]) {
++                    return -EINVAL;
++                }
++                nvme_init_sq(g_new0(NvmeSQueue, 1), n, q->sq_dma, i, q->sq_cqid, q->sq_size);
++            }
++        }
++        for (unsigned i = 0; i <= MIN(n->conf_ioqpairs, NVME_SNAP_QUEUES); i++) {
++            NvmeSnapQueue *q = &z->queue[i];
++            if (n->cq[i]) {
++                n->cq[i]->head = q->cq_head;
++                n->cq[i]->tail = q->cq_tail;
++                n->cq[i]->phase = q->cq_phase;
++            }
++            if (n->sq[i]) {
++                n->sq[i]->head = q->sq_head;
++                n->sq[i]->tail = q->sq_tail;
++                if (q->sq_head != q->sq_tail) { qemu_bh_schedule(n->sq[i]->bh); }
++            }
++        }
++        if (z->aers > n->params.aerl + 1) { return -EINVAL; }
++        for (unsigned i = 0; i < z->aers; i++) {
++            NvmeSQueue *sq = n->sq[0];
++            NvmeRequest *req = QTAILQ_FIRST(&sq->req_list);
++            if (!req) { return -EINVAL; }
++            QTAILQ_REMOVE(&sq->req_list, req, entry);
++            QTAILQ_INSERT_TAIL(&sq->out_req_list, req, entry);
++            nvme_req_clear(req);
++            req->cmd = z->aer[i];
++            req->cqe.cid = z->aer[i].cid;
++            n->aer_reqs[i] = req;
++        }
++        n->outstanding_aers = z->aers;
++    }
++    n->qs_created = z->qs_created;
++    n->irq_status = z->irq_status;
++    n->aer_mask = z->aer_mask;
++    n->temperature = z->temperature;
++    n->smart_critical_warning = z->smart_critical_warning;
++    n->cq_pending = z->cq_pending;
++    n->host_timestamp = z->host_timestamp;
++    n->timestamp_set_qemu_clock_ms = z->timestamp_set_qemu_clock_ms;
++    n->starttime_ms = z->starttime_ms;
++    n->namespace.features.err_rec = z->err_rec;
++    n->features.async_config = z->async_config;
++    n->features.temp_thresh_hi = z->temp_thresh_hi;
++    n->features.temp_thresh_low = z->temp_thresh_low;
++    n->features.hbs = z->hbs;
++    n->dmrsl = z->dmrsl;
++    n->dn = z->dn;
++    return 0;
++}
++
++static const VMStateInfo nvme_snap_info = {
++    .name = "nvme-idle-state",
++    .get = nvme_snap_get,
++    .put = nvme_snap_put,
++};
++
+ static const VMStateDescription nvme_vmstate = {
+     .name = "nvme",
+-    .unmigratable = 1,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_PCI_DEVICE(parent_obj, NvmeCtrl),
++        VMSTATE_MSIX(parent_obj, NvmeCtrl),
++        {
++            .name = "idle state",
++            .info = &nvme_snap_info,
++            .size = sizeof(NvmeCtrl),
++            .flags = VMS_SINGLE,
++            .offset = 0,
++        },
++        VMSTATE_END_OF_LIST()
++    },
+ };
+ 
+ static void nvme_class_init(ObjectClass *oc, const void *data)
+--- a/hw/pci-host/designware.c
++++ b/hw/pci-host/designware.c
+@@ -567,8 +567,23 @@
+     }
+ };
+ 
++/* The viewport and MSI regions follow registers, which are all the stream has. */
++static int designware_pcie_root_post_load(void *opaque, int version_id)
++{
++    DesignwarePCIERoot *root = opaque;
++
++    for (int dir = 0; dir < 2; dir++) {
++        for (int i = 0; i < DESIGNWARE_PCIE_NUM_VIEWPORTS; i++) {
++            designware_pcie_update_viewport(root, &root->viewports[dir][i]);
++        }
++    }
++    designware_pcie_root_update_msi_mapping(root);
++    return 0;
++}
++
+ static const VMStateDescription vmstate_designware_pcie_root = {
+     .name = "designware-pcie-root",
++    .post_load = designware_pcie_root_post_load,
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .fields = (const VMStateField[]) {
+--- a/target/arm/machine.c
++++ b/target/arm/machine.c
+@@ -377,6 +377,28 @@
+     }
+ };
+ 
++/* WFE/SEV state of arm-service-events.patch */
++static bool wl_event_needed(void *opaque)
++{
++    ARMCPU *cpu = opaque;
++
++    return cpu->wl_event_peer;
++}
++
++static const VMStateDescription vmstate_wl_event = {
++    .name = "cpu/wl-event",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = wl_event_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(env.wl_event_pending, ARMCPU),
++        VMSTATE_BOOL(env.wl_event_waiting, ARMCPU),
++        VMSTATE_UINT64(env.wl_event_sleeps, ARMCPU),
++        VMSTATE_UINT64(env.wl_event_wakes, ARMCPU),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static bool m_needed(void *opaque)
+ {
+     ARMCPU *cpu = opaque;
+@@ -1208,6 +1230,7 @@
+         &vmstate_serror,
+         &vmstate_irq_line_state,
+         &vmstate_wfxt_timer,
++        &vmstate_wl_event,
+         &vmstate_syndrome64,
+         &vmstate_pstate64,
+         NULL

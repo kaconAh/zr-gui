@@ -23,9 +23,12 @@
 #ifndef NIKON_ZR_SD_FAULT_H
 #define NIKON_ZR_SD_FAULT_H
 
+#include "nikon-zr-card-cache.h"
 #include "block/block_int-common.h"
 #include "qapi/qapi-commands-block.h"
 #include "qobject/qdict.h"
+#include "qemu/crc32c.h"
+#include "qemu/main-loop.h"
 
 #define ZR_SD_CD_INTID          0x8a
 #define ZR_SD_CD_BASE           0x17a01000
@@ -400,7 +403,7 @@ static char *zr_sdf_get(Object *obj, Error **errp)
  * detached, so a late access fails, and the next image must have the same size
  * because the namespace was built for it.
  */
-static struct { bool absent; uint64_t reads, size; char *image; } zr_cfe;
+static struct { bool absent; uint64_t reads, size, cache_mb; char *image; } zr_cfe;
 
 static bool zr_cfe_absent(NikonZ9State *s)
 {
@@ -417,15 +420,59 @@ static char *zr_cfe_get(Object *obj, Error **errp)
                            blk && blk_bs(blk) ? "true" : "false", zr_cfe.reads);
 }
 
-static void zr_cfe_set(Object *obj, const char *value, Error **errp)
+/*
+ * The first 128 bytes of the VIDEO dispatch function are common to C2.00
+ * and C1.11 at different addresses (tools/zr/c200-address-map.json).
+ * Identify the layout, not the filename. Only a positive C1.11 match
+ * permits the old exchange behaviour without reading C2.00 RAM.
+ */
+static bool zr_cfe_standby(Error **errp)
 {
-    BlockBackend *blk = blk_by_name("card");
+    uint8_t code[128];
+    uint32_t recorder, flags, button;
+
+    if (address_space_read(&address_space_memory, 0x40f74100,
+                           MEMTXATTRS_UNSPECIFIED, code, sizeof(code)) != MEMTX_OK) {
+        goto unavailable;
+    }
+    if (crc32c(UINT32_MAX, code, sizeof(code)) != 0x17543b33) {
+        if (address_space_read(&address_space_memory, 0x40f729cc,
+                               MEMTXATTRS_UNSPECIFIED, code, sizeof(code)) == MEMTX_OK &&
+            crc32c(UINT32_MAX, code, sizeof(code)) == 0x17543b33) {
+            return true;
+        }
+        goto unavailable;
+    }
+
+    /* C2.00: tests/live_short_rec.py and zrui/server.py. STOPPING (7)
+     * can outlast the LCD indication. Require all three idle indicators. */
+    if (address_space_read(&address_space_memory, 0xa0544ea6cULL,
+                           MEMTXATTRS_UNSPECIFIED, &recorder, 4) != MEMTX_OK ||
+        address_space_read(&address_space_memory, 0xa03ee2718ULL,
+                           MEMTXATTRS_UNSPECIFIED, &flags, 4) != MEMTX_OK ||
+        address_space_read(&address_space_memory, 0xa02830f88ULL,
+                           MEMTXATTRS_UNSPECIFIED, &button, 4) != MEMTX_OK) {
+        goto unavailable;
+    }
+    if (recorder || (le32_to_cpu(flags) & 0x10) || button) {
+        error_setg(errp, "zr-cfe-media requires recorder standby "
+                   "(recorder=%u flags=%#x button=%u)", le32_to_cpu(recorder),
+                   le32_to_cpu(flags), le32_to_cpu(button));
+        return false;
+    }
+    return true;
+
+unavailable:
+    error_setg(errp, "zr-cfe-media cannot verify recorder standby");
+    return false;
+}
+
+static void zr_cfe_exchange(BlockBackend *blk, const char *value, Error **errp)
+{
     BlockDriverState *bs;
     Error *err = NULL;
 
-    if (!NIKON_Z9_LAB(obj)->zr_sd_fault_model || !blk) {
-        error_setg(errp, "zr-cfe-media requires zr-sd-fault-model=on and a CFexpress drive");
-    } else if (!strcmp(value, "remove")) {
+    if (!strcmp(value, "remove")) {
         if (!blk_bs(blk)) {
             error_setg(errp, "CFexpress is already removed");
             return;
@@ -433,7 +480,8 @@ static void zr_cfe_set(Object *obj, const char *value, Error **errp)
         blk_drain(blk);
         blk_flush(blk);
         g_free(zr_cfe.image);
-        zr_cfe.image = g_strdup(blk_bs(blk)->filename);
+        zr_cfe.cache_mb = zr_card_cache ? zr_card_cache->limit / MiB : 0;
+        zr_cfe.image = g_strdup(zr_card_cache ? blk_bs(blk)->file->bs->filename : blk_bs(blk)->filename);
         zr_cfe.size = blk_getlength(blk);
         blk_remove_bs(blk);
         zr_cfe.absent = true;
@@ -445,8 +493,16 @@ static void zr_cfe_set(Object *obj, const char *value, Error **errp)
             return;
         }
         options = qdict_new();
-        qdict_put_str(options, "driver", "raw");
-        bs = bdrv_open(value[6] ? value + 7 : zr_cfe.image, NULL, options,
+        if (zr_cfe.cache_mb) {
+            qdict_put_str(options, "driver", "zr-card-cache");
+            qdict_put_int(options, "limit-mb", zr_cfe.cache_mb);
+            qdict_put_str(options, "file.driver", "file");
+            qdict_put_str(options, "file.cache.no-flush", "on");
+            qdict_put_str(options, "file.filename", value[6] ? value + 7 : zr_cfe.image);
+        } else {
+            qdict_put_str(options, "driver", "raw");
+        }
+        bs = bdrv_open(zr_cfe.cache_mb ? NULL : value[6] ? value + 7 : zr_cfe.image, NULL, options,
                        BDRV_O_RDWR, errp);
         if (!bs) {
             return;
@@ -462,6 +518,40 @@ static void zr_cfe_set(Object *obj, const char *value, Error **errp)
     } else {
         error_setg(errp, "zr-cfe-media: unknown command '%s'", value);
     }
+}
+
+static void zr_cfe_set(Object *obj, const char *value, Error **errp)
+{
+    BlockBackend *blk = blk_by_name("card");
+    static bool exchanging;
+    bool running = runstate_is_running();
+
+    if (!NIKON_Z9_LAB(obj)->zr_sd_fault_model || !blk) {
+        error_setg(errp, "zr-cfe-media requires zr-sd-fault-model=on and a CFexpress drive");
+        return;
+    }
+    if (!bql_locked() || qemu_in_vcpu_thread() || exchanging ||
+        (!running && !runstate_check(RUN_STATE_PAUSED))) {
+        error_setg(errp, "zr-cfe-media requires a running or paused VM and an idle monitor");
+        return;
+    }
+
+    /* In-band QMP holds the BQL but TCG can still execute guest RAM
+     * accesses. Park the vCPUs through drain/open and the actual swap.
+     * Block nested exchanges if block I/O re-enters the main loop. */
+    exchanging = true;
+    if (running) {
+        pause_all_vcpus();
+    }
+    if (running != runstate_is_running()) {
+        error_setg(errp, "zr-cfe-media: VM state changed");
+    } else if (zr_cfe_standby(errp)) {
+        zr_cfe_exchange(blk, value, errp);
+    }
+    if (running) {
+        resume_all_vcpus();
+    }
+    exchanging = false;
 }
 
 static void zr_sdf_init(NikonZ9State *s, MemoryRegion *mem, DeviceState *gic, BlockBackend *blk)

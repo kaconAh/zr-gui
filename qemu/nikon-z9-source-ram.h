@@ -89,7 +89,9 @@ static void video_source_ram_frame(NikonZ9State *s, const NikonRawPixels *pixels
             }
         }
     }
-    uint8_t *nv16 = nikon_raw_pixels_yuv(pixels, w, h, w, false);
+    unsigned rx = 0, ry = 0, rw = pixels->width, rh = pixels->height;
+    nikon_raw_f_roi(NULL, pixels, s->raw_pixels, w, h, &rx, &ry, &rw, &rh);
+    uint8_t *nv16 = nikon_raw_pixels_yuv_roi(pixels, rx, ry, rw, rh, w, h, w, false);
     if (!nv16) {
         s->video_source_ram_rejects++;
         return;

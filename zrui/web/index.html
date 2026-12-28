@@ -12,6 +12,7 @@
       <div class="brand"><h1>zr-gui</h1></div>
       <div class="state">
         <span id="pill" class="pill off"><i></i><b id="state">Off</b></span>
+        <span id="healthBadge" class="health-badge" hidden></span>
         <span id="detail" class="detail"></span>
       </div>
       <div class="actions">
@@ -282,6 +283,7 @@
         <nav class="tabs" id="tabs">
           <button data-tab="setups" class="on">Setups</button>
           <button data-tab="hw">Hardware</button>
+          <button data-tab="parity">Parity &amp; Debug</button>
           <button data-tab="stderr">QEMU log <em id="stderrCount">0</em></button>
           <button data-tab="serial">Serial console</button>
           <button data-tab="mon">QEMU monitor</button>
@@ -302,6 +304,39 @@
             <div><span>Video frames</span><b id="mVideo">0</b></div>
             <div><span>Body controller</span><b id="mMcu">0/0</b></div>
             <div><span>Running for</span><b id="mUptime">0 s</b></div>
+          </div>
+        </div>
+        <div class="tab" data-tab="parity">
+          <div class="tab-tools">
+            <button type="button" class="mini" id="parityRefresh">Refresh</button>
+            <button type="button" class="mini on" id="parityAuto">Auto (1.5s)</button>
+            <button type="button" class="mini" id="parityBundle">Download Bug Bundle</button>
+            <button type="button" class="mini" id="parityMcuNoise" title="Inject 0x02 into idle MCU key slots 7,8,9,68 to catch key != 1 bugs">MCU Noise: Off</button>
+          </div>
+          <div id="parityAlerts" class="parity-alerts"></div>
+          <div id="parityGrid" class="parity-grid"></div>
+          <div class="fi-box" id="fiBox">
+            <div class="fi-bar">
+              <b>Frame Inspector</b> <span class="fi-lbl">Only changed LCD frames are captured.</span>
+              <button type="button" class="mini" id="fiToggle">Inspector: Off</button>
+              <button type="button" class="mini" id="fiPause" disabled>Pause</button>
+              <button type="button" class="mini" id="fiClear">Clear</button>
+              <label class="fi-lbl">Buf <select id="fiCap"><option value="16">16</option><option value="32" selected>32</option><option value="64">64</option></select></label>
+              <button type="button" class="mini" id="fiStrict">Strict Sync</button>
+              <button type="button" class="mini" id="fiCache">Cache Model</button>
+              <button type="button" class="mini" id="fiExport">Export Repro</button>
+            </div>
+            <div class="fi-nav">
+              <button type="button" class="mini" id="fiPrev">&lt;</button>
+              <input type="range" id="fiSlider" min="0" max="0" value="0" />
+              <button type="button" class="mini" id="fiNext">&gt;</button>
+              <span id="fiPos" class="fi-pos">0 / 0</span>
+              <label class="fi-lbl">View <select id="fiView"><option value="composed">Composed</option><option value="video" disabled>Video (unavailable)</option><option value="alpha" disabled>Alpha (unavailable)</option><option value="diff">Diff vs Prev</option></select></label>
+            </div>
+            <div class="fi-body">
+              <canvas id="fiCanvas" width="320" height="200"></canvas>
+              <div id="fiMeta" class="fi-meta">Inspector disabled (zero overhead). Click "Inspector: Off" to start circular capture.</div>
+            </div>
           </div>
         </div>
         <div class="tab" data-tab="serial">
@@ -330,6 +365,10 @@
             <button class="chip">info registers -a</button>
             <button class="chip">qom-get zr-mcu-state</button>
             <button class="chip">qom-get engine1548-scanout-state</button>
+            <button class="chip">qom-get primary-d980-state</button>
+            <button class="chip">qom-get raw-pipeline-state</button>
+            <button class="chip">qom-get video-secondary-sensor-state</button>
+            <button class="chip">qom-get engine1548-source-state</button>
           </div>
           <pre class="log" id="monLog"></pre>
           <form class="prompt" id="monForm">
@@ -342,7 +381,7 @@
     </main>
 
     <footer class="foot">
-      <span>Made by kaconAh. Port of WonderLantern z63ui, built on zr-qemu, QEMU and LibRaw. Thanks to Fenestra and RdWing.</span>
+      <span>Made by kaco-NaH. Built on WonderLantern zr-qemu, QEMU and LibRaw. Thanks to Fenestra and RdWing.</span>
       <button id="creditsBtn">Credits and licenses</button>
     </footer>
 

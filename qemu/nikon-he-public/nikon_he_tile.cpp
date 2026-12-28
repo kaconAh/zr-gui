@@ -1,5 +1,6 @@
 /* WonderLantern modification, 2026-10-16: geometry, prediction mapping,
  * lifetime/complete-frame/entropy bounds and defined signed arithmetic.
+ * 2026-12-23: a tile with too few rows is refused.
  * See runtime-source-receipt.json and the two patches in the parent folder.
  * Original copyright and dual-license notices follow unchanged. */
 /* -*- C++ -*-
@@ -199,6 +200,9 @@ TileDecodeResult decode_tile(
             if (pre_tick > 5) x1_write_offset += 4;
         }
     }
+
+    // Too few rows in this tile to flush: the raster is refused, not read through NULL.
+    if (ver_st[0].state != VerLiftState::kState7) return result;
 
     // Partial-tile tail loop: 2 extra ver_lift calls with x0=NULL.
     // Flushes states 7/8 → 9 → 11 for the last few stripes.

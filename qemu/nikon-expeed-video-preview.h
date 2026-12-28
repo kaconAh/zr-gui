@@ -109,10 +109,30 @@ static bool video_preview_transfer(NikonZ9State *s)
     /* Validate and construct every output before any destination write.
      * All addresses are RAM spans, never MMIO or guest control structures. */
     for (unsigned j = 0; j < 3; j++) {
+        const uint32_t *cfg = s->engine1542_config[6+j], *fmt = s->engine1542_config[18+j];
+        /* Same duties as the RAW pipeline: rows of a running LUT pass first. */
+        dsp_pass_advance(s);
+        shown_picture_write(s, SHOWN_BY_LV1, p[2+j*2], p[3+j*2], fmt[0x30/4], cfg[0x38/4],
+                            fmt[0] == 0 ? 2 : 1);
+        nikon_tm_buffer_lost(&s->timing_model, p[2+j*2], n[2+j*2]);
+        nikon_tm_buffer_lost(&s->timing_model, p[3+j*2], n[3+j*2]);
+        if (s->preview_history.enabled) {
+            preview_invalidate(&s->preview_history, p[2+j*2], p[3+j*2],
+                               fmt[0x30/4], cfg[0x38/4], fmt[0] == 0 ? 2 : 1);
+        }
+        zr_frame_event(s, "writing", p[2+j*2], p[3+j*2], fmt[0x2c/4], fmt[0x30/4],
+                       cfg[0x38/4], fmt[0] == 0 ? 2 : 1, j, 0, 0);
         if (address_space_write(&address_space_memory,p[2+j*2],MEMTXATTRS_UNSPECIFIED,
                 output[j],n[2+j*2]) != MEMTX_OK ||
             address_space_write(&address_space_memory,p[3+j*2],MEMTXATTRS_UNSPECIFIED,
                 output[j]+n[2+j*2],n[3+j*2]) != MEMTX_OK) { goto done; }
+        if (s->preview_history.enabled && fmt[0] == 0) {
+            preview_publish(&s->preview_history, p[2+j*2], p[3+j*2],
+                            fmt[0x2c/4], fmt[0x30/4], cfg[0x38/4]);
+            nikon_tm_buffer_written(&s->timing_model, p[2+j*2], p[3+j*2], fmt[0x30/4], cfg[0x38/4]);
+        }
+        zr_frame_event(s, "preview", p[2+j*2], p[3+j*2], fmt[0x2c/4], fmt[0x30/4],
+                       cfg[0x38/4], fmt[0] == 0 ? 2 : 1, j, 0, 0);
     }
     for (unsigned j = 0; j < 3; j++) {
         const uint32_t *b = s->engine1542_config[6+j], *f = s->engine1542_config[18+j];

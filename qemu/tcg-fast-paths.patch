@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Cheaper vCPU loop for one thread with icount. No guest-visible change;
+# tests/test_vcpu_fast_paths.py compares every wake time with a build without it.
+--- a/accel/tcg/tcg-accel-ops-icount.c
++++ b/accel/tcg/tcg-accel-ops-icount.c
+@@ -68,8 +68,12 @@
+ 
+ static void icount_notify_aio_contexts(void)
+ {
+-    /* Wake up other AioContexts.  */
+-    qemu_clock_notify(QEMU_CLOCK_VIRTUAL);
++    /*
++     * Wake up other AioContexts that have something to run. The timers of
++     * the main loop run here; waking its thread for them costs a write, a
++     * poll and a fight for the BQL at every deadline.
++     */
++    qemu_clock_notify_expired(QEMU_CLOCK_VIRTUAL);
+     qemu_clock_run_timers(QEMU_CLOCK_VIRTUAL);
+ }
+ 
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -840,14 +840,23 @@
+  * for the current thread.
+  */
+ #ifdef __APPLE__
++/* Last mode this thread selected: 0 none yet, 1 execute, 2 write. */
++extern __thread int qemu_thread_jit_mode;
++
+ static inline void qemu_thread_jit_execute(void)
+ {
+-    pthread_jit_write_protect_np(true);
++    if (qemu_thread_jit_mode != 1) {
++        pthread_jit_write_protect_np(true);
++        qemu_thread_jit_mode = 1;
++    }
+ }
+ 
+ static inline void qemu_thread_jit_write(void)
+ {
+-    pthread_jit_write_protect_np(false);
++    if (qemu_thread_jit_mode != 2) {
++        pthread_jit_write_protect_np(false);
++        qemu_thread_jit_mode = 2;
++    }
+ }
+ #else
+ static inline void qemu_thread_jit_write(void) {}
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -200,6 +200,15 @@
+ void qemu_clock_notify(QEMUClockType type);
+ 
+ /**
++ * qemu_clock_notify_expired:
++ * @type: the clock type
++ *
++ * Call the notifier of the timer lists that have an expired timer, except
++ * the main loop's list: the caller runs that one itself right after.
++ */
++void qemu_clock_notify_expired(QEMUClockType type);
++
++/**
+  * qemu_clock_enable:
+  * @type: the clock type
+  * @enabled: true to enable, false to disable
+--- a/target/arm/cpregs.h
++++ b/target/arm/cpregs.h
+@@ -1227,4 +1227,7 @@
+                        (arm_is_secure(_env) && !arm_el_is_aa64((_env), 3)), \
+                        (_val))
+ 
++/* Trap of cache maintenance by set/way; the translator knows its result. */
++CPAccessResult access_tsw(CPUARMState *env, const ARMCPRegInfo *ri, bool isread);
++
+ #endif /* TARGET_ARM_CPREGS_H */
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -351,8 +351,7 @@
+ }
+ 
+ /* Check for traps from EL1 due to HCR_EL2.TSW.  */
+-static CPAccessResult access_tsw(CPUARMState *env, const ARMCPRegInfo *ri,
+-                                 bool isread)
++CPAccessResult access_tsw(CPUARMState *env, const ARMCPRegInfo *ri, bool isread)
+ {
+     if (arm_current_el(env) == 1 && (arm_hcr_el2_eff(env) & HCR_TSW)) {
+         return CP_ACCESS_TRAP_EL2;
+--- a/target/arm/tcg/translate-a64.c
++++ b/target/arm/tcg/translate-a64.c
+@@ -2888,7 +2888,28 @@
+         ri = redirect_cpreg(s, key, isread);
+     }
+ 
+-    if (ri->accessfn || (ri->fgt && s->fgt_active)) {
++    if (ri->accessfn == access_tsw && !s->fgt_active &&
++        (ri->type & ARM_CP_SPECIAL_MASK) == ARM_CP_NOP) {
++        /*
++         * Cache maintenance by set/way does nothing here but may trap from
++         * EL1 to EL2. HCR_EL2.TSW as stored is only ever masked to get the
++         * effective bit, so while it is clear there is nothing to check.
++         * Firmware flushes whole caches in loops of this instruction.
++         */
++        if (s->current_el == 1) {
++            TCGLabel *no_trap = gen_new_label();
++            TCGv_i64 hcr = tcg_temp_new_i64();
++
++            gen_a64_update_pc(s, 0);
++            tcg_gen_ld_i64(hcr, tcg_env, offsetof(CPUARMState, cp15.hcr_el2));
++            tcg_gen_brcondi_i64(TCG_COND_TSTEQ, hcr, HCR_TSW, no_trap);
++            gen_helper_access_check_cp_reg(tcg_temp_new_ptr(), tcg_env,
++                                           tcg_constant_i32(key),
++                                           tcg_constant_i32(syndrome),
++                                           tcg_constant_i32(isread));
++            gen_set_label(no_trap);
++        }
++    } else if (ri->accessfn || (ri->fgt && s->fgt_active)) {
+         /* Emit code to perform further access permissions checks at
+          * runtime; this may result in an exception.
+          */
+--- a/util/osdep.c
++++ b/util/osdep.c
+@@ -30,6 +30,10 @@
+ #include "qemu/mprotect.h"
+ #include "qemu/hw-version.h"
+ #include "monitor/monitor.h"
++
++#ifdef __APPLE__
++__thread int qemu_thread_jit_mode;
++#endif
+ 
+ static const char *hw_version = QEMU_HW_VERSION;
+ 
+--- a/util/qemu-timer.c
++++ b/util/qemu-timer.c
+@@ -148,6 +148,17 @@
+     }
+ }
+ 
++void qemu_clock_notify_expired(QEMUClockType type)
++{
++    QEMUTimerList *timer_list;
++    QEMUClock *clock = qemu_clock_ptr(type);
++    QLIST_FOREACH(timer_list, &clock->timerlists, list) {
++        if (timer_list != main_loop_tlg.tl[type] && timerlist_expired(timer_list)) {
++            timerlist_notify(timer_list);
++        }
++    }
++}
++
+ /* Disabling the clock will wait for related timerlists to stop
+  * executing qemu_run_timers.  Thus, this functions should not
+  * be used from the callback of a timer that is based on @clock.

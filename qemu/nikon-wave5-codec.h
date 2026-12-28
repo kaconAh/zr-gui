@@ -8,6 +8,7 @@
 #include <x264.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
+#include "nikon-wave5-gop.h"
 
 static uint64_t wl_perf_wave5_encode_us;
 static uint64_t wl_perf_wave5_frames;
@@ -19,6 +20,9 @@ typedef struct WlHevcCodec {
     x265_encoder *encoder;
     x264_param_t *avc_param;
     x264_t *avc_encoder;
+    bool avc_header_aud;   /* the header answer already opened the first access unit */
+    WlRate *rate;          /* low delay; a reordered GOP has its own */
+    WlAvcGop *gop;         /* AVC with a reordered GOP; avc_encoder then makes the headers only */
     /* Optional VideoToolbox HW encoder (ZR_WAVE5_HW=1) */
     AVCodecContext *vt_ctx;
     AVFrame *vt_frame;
@@ -38,6 +42,7 @@ static void wl_hevc_close(WlHevcCodec *codec)
     for (unsigned k = 0; k < 4; k++) {
         if (codec->vt_hdr[k]) { g_byte_array_free(codec->vt_hdr[k], TRUE); }
     }
+    wl_gop_close(codec->gop); wl_rate_free(codec->rate);
     if (codec->avc_encoder) { x264_encoder_close(codec->avc_encoder); }
     if (codec->avc_param) {
         x264_param_cleanup(codec->avc_param);
@@ -204,22 +209,26 @@ static WlHevcCodec *wl_vt_open(unsigned mode, unsigned width, unsigned height, u
     return codec;
 }
 
-static unsigned wl_wave5_threads(void)
+/* ZR_WAVE5_THREADS, unset: preset. H.265 wavefront rows on 8 threads: 5.4K 630 -> 121 ms a picture.
+ * One picture in is still one picture out, in the same order and of the same type. */
+static unsigned wl_wave5_threads(unsigned preset)
 {
     const char *e = getenv("ZR_WAVE5_THREADS");
-    if (!e || !*e) { return 0; }
+    if (!e || !*e) { return MIN(preset, g_get_num_processors() / 2); }
     int n = atoi(e);
     return n > 1 ? (unsigned)MIN(n, 16) : 0;
 }
 
 static WlHevcCodec *wl_hevc_open(unsigned width, unsigned height, unsigned depth,
                                unsigned fps_n, unsigned fps_d, bool lossless,
-                               unsigned keyframe_period, bool high_tier)
+                               const unsigned crop[4], unsigned keyframe_period, bool high_tier)
 {
     if (!width || !height || (width | height) & 1 || width > 8192 || height > 8192 ||
         (depth != 8 && depth != 10) || !fps_n || !fps_d) { return NULL; }
+    /* The x265 API only has a right and a bottom conformance offset. */
+    if (crop[0] || crop[1] || crop[2] >= width || crop[3] >= height) { return NULL; }
     const char *hw = getenv("ZR_WAVE5_HW");
-    if (hw && hw[0] == '1' && !lossless) {
+    if (hw && hw[0] == '1' && !lossless && !crop[2] && !crop[3]) {
         WlHevcCodec *vt = wl_vt_open(1, width, height, depth, fps_n, fps_d, keyframe_period);
         if (vt) { return vt; }
     }
@@ -233,7 +242,10 @@ static WlHevcCodec *wl_hevc_open(unsigned width, unsigned height, unsigned depth
         wl_hevc_close(codec); return NULL;
     }
     x265_param *p = codec->param;
-    p->sourceWidth = width; p->sourceHeight = height;
+    /* The coded size stays width x height (1088 lines for a 1080 picture); x265 takes the
+     * shown size and the offsets, and pads the hidden edge by itself. */
+    p->sourceWidth = width - crop[2]; p->sourceHeight = height - crop[3];
+    p->confWinRightOffset = crop[2]; p->confWinBottomOffset = crop[3];
     p->internalCsp = X265_CSP_I420; p->internalBitDepth = depth;
     p->fpsNum = fps_n; p->fpsDenom = fps_d;
     p->frameNumThreads = 1;
@@ -246,7 +258,7 @@ static WlHevcCodec *wl_hevc_open(unsigned width, unsigned height, unsigned depth
         p->keyframeMax = keyframe_period; p->keyframeMin = 1;
         p->scenecutThreshold = 0; p->bOpenGOP = 0;
     }
-    unsigned threads = wl_wave5_threads();
+    unsigned threads = wl_wave5_threads(8);
     p->bEnableWavefront = threads > 1 ? 1 : 0;
     p->bEnablePsnr = 0; p->bEnableSsim = 0;
     p->logLevel = X265_LOG_ERROR;
@@ -256,10 +268,11 @@ static WlHevcCodec *wl_hevc_open(unsigned width, unsigned height, unsigned depth
         bool high_fps = fps_d > 0 && fps_n > 35U * fps_d;
         if (width > 4096 || height > 2160) {
             p->levelIdc = high_fps ? 61 : 60;
-        } else if (width > 1920 || height > 1080) {
+        } else if (width > 1920 || height > 1088) {
             p->levelIdc = high_fps ? 52 : 51;
         } else {
-            p->levelIdc = high_fps ? 42 : 41;
+            /* HEVC has no level 4.2: 4.1 ends at 133,693,440 luma samples per second. */
+            p->levelIdc = (uint64_t)width * height * fps_n > 133693440ULL * fps_d ? 50 : 41;
         }
     }
     p->rc.rfConstant = 18;
@@ -279,17 +292,25 @@ static WlHevcCodec *wl_hevc_open(unsigned width, unsigned height, unsigned depth
     return codec;
 }
 
-static WlHevcCodec *wl_video_open(unsigned mode, unsigned width, unsigned height, unsigned depth,
+/* rate: NULL or !on = the encoders keep their fixed quality. */
+static WlHevcCodec *wl_video_open_rate(unsigned mode, unsigned width, unsigned height, unsigned depth,
                                 unsigned fps_n, unsigned fps_d, bool lossless,
-                                const unsigned crop[4], unsigned keyframe_period, bool high_tier)
+                                const unsigned crop[4], unsigned keyframe_period, bool high_tier,
+                                const WlGopRequest *gop, const WlRateRequest *rate)
 {
-    if (mode == 1) { return wl_hevc_open(width, height, depth, fps_n, fps_d, lossless, keyframe_period, high_tier); }
+    if (gop && gop->size && mode != 3) { return NULL; }
+    if (lossless) { rate = NULL; }
+    if (mode == 1) {
+        WlHevcCodec *codec = wl_hevc_open(width, height, depth, fps_n, fps_d, lossless, crop, keyframe_period, high_tier);
+        if (codec && !codec->vt_ctx) { codec->rate = wl_rate_new(rate, width, height, depth, fps_n, fps_d, keyframe_period, 1, .8); }
+        return codec;
+    }
     if (mode != 3 || !width || !height || (width | height) & 1 ||
         width > 8192 || height > 8192 || (depth != 8 && depth != 10) || !fps_n || !fps_d) {
         return NULL;
     }
     const char *hw = getenv("ZR_WAVE5_HW");
-    if (hw && hw[0] == '1' && !lossless && !crop[0] && !crop[1] && !crop[2] && !crop[3]) {
+    if (hw && hw[0] == '1' && !(gop && gop->size) && !lossless && !crop[0] && !crop[1] && !crop[2] && !crop[3]) {
         WlHevcCodec *vt = wl_vt_open(3, width, height, depth, fps_n, fps_d, keyframe_period);
         if (vt) { return vt; }
     }
@@ -307,7 +328,8 @@ static WlHevcCodec *wl_video_open(unsigned mode, unsigned width, unsigned height
     p->crop_rect.i_right = crop[2]; p->crop_rect.i_bottom = crop[3];
     p->i_fps_num = fps_n; p->i_fps_den = fps_d;
     p->i_timebase_num = fps_d; p->i_timebase_den = fps_n;
-    unsigned threads = wl_wave5_threads();
+    /* One slice for each thread, so none for small pictures. */
+    unsigned threads = wl_wave5_threads(MIN(4, height / 270));
     p->i_threads = threads > 1 ? (int)threads : 1;
     p->i_lookahead_threads = 1;
     p->i_bframe = 0; p->rc.i_lookahead = 0; p->b_vfr_input = 0;
@@ -322,10 +344,32 @@ static WlHevcCodec *wl_video_open(unsigned mode, unsigned width, unsigned height
     if (x264_param_apply_profile(p, lossless ? "high444" : depth == 10 ? "high10" : "high") < 0) {
         wl_hevc_close(codec); return NULL;
     }
+    if (gop && gop->size) {
+        codec->gop = wl_gop_open(p, keyframe_period, gop);
+        if (!codec->gop) { wl_hevc_close(codec); return NULL; }
+        codec->gop->rate = wl_rate_new(rate, width, height, depth, fps_n, fps_d, keyframe_period, gop->size, 1);
+        *p = codec->gop->param; p->opaque = NULL;
+    }
     codec->avc_encoder = x264_encoder_open(p);
     if (!codec->avc_encoder) { wl_hevc_close(codec); return NULL; }
     codec->width = width; codec->height = height; codec->depth = depth; codec->codec_mode = mode;
+    if (!codec->gop) { codec->rate = wl_rate_new(rate, width, height, depth, fps_n, fps_d, keyframe_period, 1, 1); }
     return codec;
+}
+
+static G_GNUC_UNUSED WlHevcCodec *wl_video_open_gop(unsigned mode, unsigned width, unsigned height, unsigned depth,
+                                unsigned fps_n, unsigned fps_d, bool lossless,
+                                const unsigned crop[4], unsigned keyframe_period, bool high_tier,
+                                const WlGopRequest *gop)
+{
+    return wl_video_open_rate(mode, width, height, depth, fps_n, fps_d, lossless, crop, keyframe_period, high_tier, gop, NULL);
+}
+
+static G_GNUC_UNUSED WlHevcCodec *wl_video_open(unsigned mode, unsigned width, unsigned height, unsigned depth,
+                                unsigned fps_n, unsigned fps_d, bool lossless,
+                                const unsigned crop[4], unsigned keyframe_period, bool high_tier)
+{
+    return wl_video_open_gop(mode, width, height, depth, fps_n, fps_d, lossless, crop, keyframe_period, high_tier, NULL);
 }
 
 static bool wl_hevc_headers(WlHevcCodec *codec, GByteArray *output,
@@ -371,6 +415,7 @@ static bool wl_hevc_headers(WlHevcCodec *codec, GByteArray *output,
         if (!(options & masks[slot]) || (slot == 1 && codec->codec_mode == 3)) { continue; }
         if (!data[slot] || !wl_header_nal(output, data[slot], bytes[slot], &lengths[slot])) { return false; }
     }
+    codec->avc_header_aud = codec->codec_mode == 3 && (options & 0x20);
     return output->len != 0;
 }
 
@@ -473,11 +518,20 @@ static bool wl_hevc_picture(WlHevcCodec *codec, uint8_t *planes[3], const unsign
         if (ok) { wl_perf_wave5_frames++; }
         return ok;
     }
+    /* Both encoders start a period by count alone. */
+    unsigned period = codec->codec_mode == 3 ? codec->avc_param->i_keyint_max : codec->param->keyframeMax;
+    unsigned type = codec->frames % MAX(1, period) != 0, qp = 0, start = output->len;
+    WlRateActivity activity = {0};
+    if (codec->rate) {
+        activity = wl_rate_activity(codec->rate, planes[0], strides[0], true);
+        qp = wl_rate_qp(codec->rate, type, activity, true);
+    }
     if (codec->codec_mode == 3) {
         x264_picture_t input, result;
         x264_picture_init(&input); x264_picture_init(&result);
         input.img.i_csp = X264_CSP_I420 | (codec->depth > 8 ? X264_CSP_HIGH_DEPTH : 0);
         input.img.i_plane = 3; input.i_pts = pts;
+        if (codec->rate) { input.i_qpplus1 = (int)qp + 1; }
         for (unsigned i = 0; i < 3; i++) {
             input.img.plane[i] = planes[i]; input.img.i_stride[i] = strides[i];
         }
@@ -495,6 +549,7 @@ static bool wl_hevc_picture(WlHevcCodec *codec, uint8_t *planes[3], const unsign
             }
             if (nals[i].i_type == NAL_SLICE || nals[i].i_type == NAL_SLICE_IDR) { *nal_type = nals[i].i_type; }
         }
+        if (codec->rate) { wl_rate_done(codec->rate, type, qp, activity, output->len - start); }
         codec->frames++;
         wl_perf_wave5_encode_us += (uint64_t)(g_get_monotonic_time() - t0);
         wl_perf_wave5_frames++;
@@ -510,6 +565,7 @@ static bool wl_hevc_picture(WlHevcCodec *codec, uint8_t *planes[3], const unsign
     codec->api->picture_init(codec->param, input);
     codec->api->picture_init(codec->param, result);
     input->bitDepth = codec->depth; input->pts = pts;
+    if (codec->rate) { input->forceqp = (int)qp + 1; }
     for (unsigned i = 0; i < 3; i++) {
         input->planes[i] = planes[i]; input->stride[i] = strides[i];
     }
@@ -525,9 +581,65 @@ static bool wl_hevc_picture(WlHevcCodec *codec, uint8_t *planes[3], const unsign
             }
             if (nals[i].type < 32) { *nal_type = nals[i].type; }
         }
-        if (valid) { codec->frames++; wl_perf_wave5_frames++; }
+        if (valid) {
+            if (codec->rate) { wl_rate_done(codec->rate, type, qp, activity, output->len - start); }
+            codec->frames++; wl_perf_wave5_frames++;
+        }
     }
     codec->api->picture_free(input); codec->api->picture_free(result);
     wl_perf_wave5_encode_us += (uint64_t)(g_get_monotonic_time() - t0);
     return valid;
+}
+
+typedef struct WlVideoResult {
+    bool delayed;                /* the source was taken, no coded picture yet */
+    bool end;                    /* planes == NULL and nothing left */
+    unsigned nal_type, pic_type; /* pic_type: 0 I, 1 P, 2 B */
+    uint64_t pts;                /* the source this coded picture shows */
+} WlVideoResult;
+
+/* ZR puts the delimiter from the header answer in front of the first picture. H.264
+ * files of the camera have one delimiter there, so that picture brings none. A
+ * second one is an empty access unit and hides the IDR from parameter set insertion. */
+static void wl_avc_first_delimiter(WlHevcCodec *codec, GByteArray *output, unsigned start)
+{
+    static const uint8_t aud[] = {0, 0, 0, 1, 9};
+    if (!codec->avc_header_aud) { return; }
+    codec->avc_header_aud = false;
+    if (output->len > start + 6 && !memcmp(output->data + start, aud, sizeof(aud))) {
+        g_byte_array_remove_range(output, start, 6);
+    }
+}
+
+/* One ENC_PIC. planes == NULL: no more sources, return what is left. */
+static bool wl_video_picture(WlHevcCodec *codec, uint8_t *planes[3], const unsigned strides[3],
+                             uint64_t pts, GByteArray *output, WlVideoResult *result)
+{
+    memset(result, 0, sizeof(*result));
+    if (!codec) { return false; }
+    unsigned start = output->len;
+    if (!codec->gop) {
+        if (!planes) { result->end = true; return true; }
+        if (!wl_hevc_picture(codec, planes, strides, pts, output, &result->nal_type)) { return false; }
+        wl_avc_first_delimiter(codec, output, start);
+        unsigned type = result->nal_type;
+        result->pts = pts;
+        result->pic_type = codec->codec_mode == 3 ? type != 5 : !(type >= 16 && type <= 23);
+        return true;
+    }
+    int64_t t0 = g_get_monotonic_time();
+    WlGopPicture *picture;
+    int made = wl_gop_encode(codec->gop, planes, strides, pts, &picture);
+    wl_perf_wave5_encode_us += (uint64_t)(g_get_monotonic_time() - t0);
+    if (made < 0) {
+        fprintf(stderr, "wave5: reordered GOP failed: %s\n", codec->gop->error);
+        return false;
+    }
+    if (!made) { result->delayed = planes != NULL; result->end = !planes; return true; }
+    g_byte_array_append(output, picture->data->data, picture->data->len);
+    wl_avc_first_delimiter(codec, output, start);
+    result->pts = picture->pts; result->nal_type = picture->nal_type; result->pic_type = picture->pic_type;
+    wl_gop_picture_free(picture);
+    codec->frames++; wl_perf_wave5_frames++;
+    return true;
 }

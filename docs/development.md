@@ -12,7 +12,21 @@ zrui/run.sh --runs-dir /tmp/second --port 0   # a second, independent camera
 zrui/run.sh --help
 ```
 
-Useful environment variables:
+Press `D` for Developer tools. Frame Inspector captures changed LCD frames while enabled. Keep its exports private.
+
+### Experimental features
+
+These simulations are off by default. They model state changes inside QEMU and do not require external devices.
+
+| Variable | Meaning |
+| --- | --- |
+| `ZRUI_LTC_SIM=25` | Generate a 25 fps timecode signal |
+| `ZRUI_WIFI_SIM=mesh` | Simulate Wi-Fi events locally |
+| `ZRUI_HDMI_MODEL=1`, `ZRUI_USB_MODEL=1` | Enable the corresponding connection model |
+| `ZRUI_POWER_MODEL=1` | Enable simulated power events |
+| `ZRUI_SNAPSHOT=1` | Cache a ready state for matching launch inputs. Keep snapshots private. |
+
+### Other environment variables
 
 | Variable | Meaning |
 | --- | --- |

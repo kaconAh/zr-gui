@@ -107,6 +107,14 @@ static int wonderlantern_nv16_jpeg_scaled(const uint8_t *y, size_t y_bytes,
     free(ctx); return 1;
 }
 
+/* The engine never stores more than its output limit (0: no limit). The job still completes and
+ * reports the whole size: the camera's quality control compares it with the wanted range and
+ * encodes the same picture again with coarser tables. */
+static inline size_t wonderlantern_jpeg_stored(size_t bytes, size_t limit)
+{
+    return limit && bytes > limit ? limit : bytes;
+}
+
 static int wonderlantern_nv16_jpeg(const uint8_t *y, size_t y_bytes,
                                   const uint8_t *uv, size_t uv_bytes,
                                   unsigned width, unsigned height, unsigned stride,

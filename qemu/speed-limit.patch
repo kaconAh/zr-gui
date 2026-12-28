@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Speed limit against the host clock for icount with sleep=off. It only waits on
+# the host: tests/test_speed_limit.py compares guest wake times with and without.
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -288,8 +288,61 @@
+      * with CHECKPOINT_CLOCK_VIRTUAL_RT.
+      */
+     icount_warp_rt();
++}
++
++static unsigned speed_limit;
++static int64_t limit_host, limit_virtual, limit_seen;
++static int64_t limit_lost_ns, limit_stall_ns;
++
++void icount_set_speed_limit(unsigned percent)
++{
++    speed_limit = icount_sleep ? 0 : MIN(percent, 10000);
++    limit_host = limit_seen = get_clock();
++    limit_virtual = icount_get();
++    limit_lost_ns = limit_stall_ns = 0;
++}
++
++unsigned icount_get_speed_limit(int64_t *lost_ns, int64_t *stall_ns)
++{
++    if (lost_ns) {
++        *lost_ns = limit_lost_ns;
++        *stall_ns = limit_stall_ns;
++    }
++    return speed_limit;
+ }
+ 
++int icount_ahead_ms(void)
++{
++    const int64_t gap = 200 * SCALE_MS, lag = 50 * SCALE_MS;
++
++    if (!speed_limit) {
++        return 0;
++    }
++    int64_t host = get_clock(), now = icount_get();
++    /*
++     * The vCPU thread comes here every few milliseconds. A long gap is a pause,
++     * a stalled or a sleeping host: that time is not made up for.
++     */
++    if (host - limit_seen > gap) {
++        limit_stall_ns += host - limit_seen;
++        limit_host = host;
++        limit_virtual = now;
++    }
++    limit_seen = host;
++    int64_t ahead = (now - limit_virtual) * 100 / speed_limit - (host - limit_host);
++    /*
++     * A heavy stretch of guest work is made up for, up to 50 ms. The rest is
++     * dropped. The start moves along to keep the numbers small.
++     */
++    if (ahead < -lag || host - limit_host > NANOSECONDS_PER_SECOND) {
++        limit_lost_ns += MAX(-lag - ahead, 0);
++        ahead = MAX(ahead, -lag);
++        limit_virtual = now;
++        limit_host = host + ahead;
++    }
++    return MAX(ahead, 0) / SCALE_MS;
++}
++
+ void icount_start_warp_timer(void)
+ {
+     int64_t clock;
+@@ -315,6 +368,10 @@
+             return;
+         }
+ 
++        if (icount_ahead_ms()) {
++            return; /* the vCPU thread waits for the host clock and comes back */
++        }
++
+         replay_checkpoint(CHECKPOINT_CLOCK_WARP_START);
+     } else {
+         /* warp clock deterministically in record/replay mode */
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -27,6 +27,7 @@
+ #include "qemu/lockable.h"
+ #include "system/tcg.h"
+ #include "system/replay.h"
++#include "system/runstate.h"
+ #include "exec/icount.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/notify.h"
+@@ -108,9 +109,25 @@
+ static void rr_wait_io_event(void)
+ {
+     CPUState *cpu;
++    int ahead = icount_enabled() ? icount_ahead_ms() : 0;
+ 
++    if (ahead && runstate_is_running()) {
++        qemu_cond_timedwait_bql(first_cpu->halt_cond, ahead);
++    }
+     while (all_cpu_threads_idle()) {
+         rr_stop_kick_timer();
++        if (icount_enabled() && icount_get_speed_limit(NULL, NULL) && runstate_is_running()) {
++            /*
++             * The main loop leaves an idle clock alone while it is ahead, so
++             * wake it up when that is over.
++             */
++            ahead = icount_ahead_ms();
++            if (!ahead) {
++                qemu_notify_event();
++            }
++            qemu_cond_timedwait_bql(first_cpu->halt_cond, ahead ? ahead : 10);
++            continue;
++        }
+         qemu_cond_wait_bql(first_cpu->halt_cond);
+     }
+ 
+--- a/include/exec/icount.h
++++ b/include/exec/icount.h
+@@ -73,4 +73,14 @@
+ void icount_account_warp_timer(void);
+ void icount_notify_exit(void);
+ 
++/*
++ * With sleep=off the virtual clock may run faster than the host's. A limit in
++ * percent of host time holds it back; 0 is no limit. BQL.
++ */
++void icount_set_speed_limit(unsigned percent);
++/* The limit, the lag that was dropped and the time of host stalls. */
++unsigned icount_get_speed_limit(int64_t *lost_ns, int64_t *stall_ns);
++/* Milliseconds that the virtual clock is ahead of the limit, else 0. BQL. */
++int icount_ahead_ms(void);
++
+ #endif /* EXEC_ICOUNT_H */

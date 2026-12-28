@@ -3,7 +3,7 @@ and AF-frame detection on the LCD (difference of two LV frames, colour-agnostic)
 
 Pure stdlib; talks to a running zrui over HTTP (same API the MCP server uses).
 Known limit (FW C2.00 in zrui, 10. 12. 2026): the effective focus mode stays MF even when the
-setting is AF-S/AF-C/AF-F, so the stock LV shows no AF frame yet.
+setting is AF-S/AF-C/AF-F, so the stock LV shows no AF frame yet. See docs/night/a1-af.md.
 """
 import json
 import time
@@ -18,7 +18,7 @@ I_AREA = (0, 4)       # AF-area mode cell
 FOCUS_ORDER = ["AF-S", "AF-C", "AF-F", "MF"]
 # AF-area mode strip (left-most = single point); left from single point wraps
 AREA_ORDER = ["single", "wide-s", "wide-l", "wide-c1", "wide-c2", "tracking", "auto"]
-# Live-view image on the LCD in stock VIDEO; corners for touch
+# Live-view image on the LCD in stock VIDEO (3:2 window incl. open gate); corners for touch
 LV_RECT = (0, 0, 1120, 720)
 # inset so the taps miss the stock OSD buttons (MENU top-left, REC bottom-right, …)
 CORNERS = {"tl": (0.12, 0.14), "tr": (0.86, 0.14), "bl": (0.12, 0.86), "br": (0.86, 0.80),

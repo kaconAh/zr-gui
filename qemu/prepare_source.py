@@ -44,6 +44,30 @@ if subprocess.run(command + ['--forward', '--dry-run'], cwd=root,
 elif subprocess.run(command + ['--reverse', '--dry-run'], cwd=root,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
     raise SystemExit('Unexpected ARM source: exact CNTFRQ patch cannot be verified')
+snapshot_patch = here / 'ready-state-snapshot.patch'
+command = ['patch', '--batch', '--fuzz=0', '-p1', '-i', str(snapshot_patch)]
+if subprocess.run(command + ['--forward', '--dry-run'], cwd=root,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+    subprocess.run(command + ['--forward'], cwd=root, check=True)
+elif subprocess.run(command + ['--reverse', '--dry-run'], cwd=root,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+    raise SystemExit('Unexpected QEMU source: ready-state snapshot patch cannot be verified')
+limit_patch = here / 'speed-limit.patch'
+command = ['patch', '--batch', '--fuzz=0', '-p1', '-i', str(limit_patch)]
+if subprocess.run(command + ['--forward', '--dry-run'], cwd=root,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+    subprocess.run(command + ['--forward'], cwd=root, check=True)
+elif subprocess.run(command + ['--reverse', '--dry-run'], cwd=root,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+    raise SystemExit('Unexpected QEMU source: speed limit patch cannot be verified')
+tcg_patch = here / 'tcg-fast-paths.patch'
+command = ['patch', '--batch', '--fuzz=0', '-p1', '-i', str(tcg_patch)]
+if subprocess.run(command + ['--forward', '--dry-run'], cwd=root,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+    subprocess.run(command + ['--forward'], cwd=root, check=True)
+elif subprocess.run(command + ['--reverse', '--dry-run'], cwd=root,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+    raise SystemExit('Unexpected TCG source: vCPU fast path patch cannot be verified')
 for overlay in here.glob('nikon-*'):
     if overlay.suffix in ('.c', '.h'):
         target=root/'hw/arm'/overlay.name

@@ -42,6 +42,6 @@ mkdir -p "$APP/Contents/Resources/en.lproj"
 printf 'CFBundleName = "zr-gui";\nCFBundleDisplayName = "zr-gui";\n' > "$APP/Contents/Resources/en.lproj/InfoPlist.strings"
 
 swiftc -O -framework Cocoa -framework WebKit \
-  "$DIR/macos/main.swift" -o "$APP/Contents/MacOS/ZR"
+  "$DIR/macos/ServerOutput.swift" "$DIR/macos/main.swift" -o "$APP/Contents/MacOS/ZR"
 touch "$APP"
 echo "Built $APP (with AppIcon.icns)"

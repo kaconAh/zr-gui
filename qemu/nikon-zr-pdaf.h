@@ -58,7 +58,7 @@ typedef struct ZrPdafState {
     int32_t last_defocus;
     uint32_t last_contrast;
     uint64_t last_buf_pa;
-    uint64_t last_scene_epoch;
+    uint64_t last_scene_epoch, input_frame;
     int32_t last_rendered_defocus;
     uint64_t frames;
     uint64_t dma_writes;
@@ -72,11 +72,11 @@ typedef struct ZrPdafState {
     bool frame_due;
     ZrPdafZone *zone;               /* scene correlation, cols * rows */
     const void *scanned;
-    unsigned cols, rows;
-    uint64_t scans;
+    unsigned cols, rows, rendered_stride;
+    uint64_t scans, renders;
     uint8_t cdaf_request[0x5c];     /* AF windows of the ring entry, +0x58..+0xb3 */
     const void *cdaf_scanned;
-    uint64_t cdaf_epoch, cdaf_writes;
+    uint64_t cdaf_epoch, cdaf_input_frame, cdaf_writes;
     ZrCdafSums cdaf_along[ZR_CDAF_WINDOWS], cdaf_across[ZR_CDAF_WINDOWS], cdaf_cell[ZR_CDAF_CELLS];
 } ZrPdafState;
 
@@ -85,6 +85,8 @@ typedef struct ZrPdafState {
 #ifdef ZR_PDAF_IMPL
 #ifndef ZR_PDAF_IMPL_DONE
 #define ZR_PDAF_IMPL_DONE
+
+#include "nikon-host-rows.h"
 
 static void zr_pdaf_apply_nor_group14(NikonZ9State *s)
 {
@@ -149,9 +151,14 @@ static uint32_t zr_pdaf_scene_contrast(NikonZ9State *s)
     return CLAMP(contrast, 150U, 1000U);
 }
 
-/* The firmware stamps every frame with CNTPCT / 24. QEMU runs the 24 MHz
- * counter with a whole number of nanoseconds per tick (41). */
-#define ZR_PDAF_NS_PER_US        984
+/* The firmware stamps every frame with CNTPCT / 24. Convert the stamps
+ * back to the virtual clock used for the focus encoder history. A count
+ * takes 41 ns in the integer timer mode and 1/24 MHz in exact mode. */
+static unsigned zr_pdaf_ns_per_us(void)
+{
+    return gt_exact_cntfrq_enabled() ? 1000 : 24 * 41;
+}
+
 /* The lens position a buffer shows, before the time of its frame. Model parameter
  * as well: fitted to the firmware's focus plane records (33..40 ms). */
 #define ZR_PDAF_EXPOSURE_NS      36000000
@@ -177,6 +184,7 @@ static bool zr_pdaf_ring(NikonZ9State *s, ZrPdafFrame *last, ZrPdafFrame next[2]
 {
     uint64_t us[ZR_PDAF_RING_ENTRIES], newest = 0, before = 0;
     uint64_t buf[ZR_PDAF_RING_ENTRIES];
+    unsigned ns_per_us = zr_pdaf_ns_per_us();
     uint32_t count = 0;
     if (!dma_ram_range(s, ZR_PDAF_RING_COUNT_ADDR, 4) ||
         !dma_ram_range(s, ZR_PDAF_RING_BASE_ADDR, ZR_PDAF_RING_ENTRIES * ZR_PDAF_RING_STRIDE)) {
@@ -192,7 +200,7 @@ static bool zr_pdaf_ring(NikonZ9State *s, ZrPdafFrame *last, ZrPdafFrame next[2]
         if (us[i] >= newest) {
             before = newest;
             newest = us[i];
-            *last = (ZrPdafFrame) { entry, buf[i], (int64_t)(us[i] * ZR_PDAF_NS_PER_US) };
+            *last = (ZrPdafFrame) { entry, buf[i], (int64_t)(us[i] * ns_per_us) };
         } else if (us[i] > before) {
             before = us[i];
         }
@@ -203,7 +211,7 @@ static bool zr_pdaf_ring(NikonZ9State *s, ZrPdafFrame *last, ZrPdafFrame next[2]
     uint64_t oldest[2] = { UINT64_MAX, UINT64_MAX };
     for (unsigned k = 0; k < 2; k++) {
         next[k] = *last;
-        next[k].ns += (before ? newest - before : 0) * (k + 1) * ZR_PDAF_NS_PER_US;
+        next[k].ns += (before ? newest - before : 0) * (k + 1) * ns_per_us;
     }
     for (unsigned i = 0; i < count; i++) {
         uint64_t used = us[i];
@@ -221,6 +229,26 @@ static bool zr_pdaf_ring(NikonZ9State *s, ZrPdafFrame *last, ZrPdafFrame next[2]
         }
     }
     return true;
+}
+
+/* Workers only read the current host image and write disjoint rows of the
+ * correlation grid. The vCPU publishes the DMA buffer after the join. */
+typedef struct ZrPdafScan {
+    ZrPdafZone *zone;
+    const NikonRawPixels *raw;
+    unsigned cols, rows;
+} ZrPdafScan;
+
+static void zr_pdaf_scan_rows(void *opaque, unsigned begin, unsigned end)
+{
+    const ZrPdafScan *job = opaque;
+    const NikonRawPixels *raw = job->raw;
+    for (unsigned y = begin; y < end; y++) {
+        for (unsigned x = 0; x < job->cols; x++) {
+            zr_pdaf_zone_scan(&job->zone[y * job->cols + x], raw->samples,
+                              raw->width, raw->height, raw->white, x, y, job->cols, job->rows);
+        }
+    }
 }
 
 /* Entry +0xf8 buffer, +0x144 zone stride, +0x148 row stride, +0x14c first byte
@@ -242,29 +270,39 @@ static void zr_pdaf_fill(NikonZ9State *s, const ZrPdafFrame *frame, int32_t defo
         return;
     }
     unsigned cols = row / zone, rows = end / row, zones = cols * rows;
-    bool scan = p->cols != cols || p->rows != rows || s->zr_scene.epoch != p->last_scene_epoch || raw != p->scanned;
+    bool resized = p->cols != cols || p->rows != rows;
+    /* The temporal input can stamp new samples without replacing the scene. */
+    bool scan = resized || s->zr_scene.epoch != p->last_scene_epoch ||
+                s->raw_temporal_input_frames != p->input_frame || raw != p->scanned;
     if (scan) {
-        g_free(p->zone);
-        p->zone = g_new(ZrPdafZone, zones);
-        for (unsigned i = 0; i < zones; i++) {
-            zr_pdaf_zone_scan(&p->zone[i], raw->samples, raw->width, raw->height, raw->white,
-                              i % cols, i / cols, cols, rows);
+        if (resized) {
+            p->zone = g_renew(ZrPdafZone, p->zone, zones);
         }
+        ZrPdafScan job = { p->zone, raw, cols, rows };
+        nikon_rows_run(zr_pdaf_scan_rows, &job, rows, 1);
         p->cols = cols;
         p->rows = rows;
         p->last_scene_epoch = s->zr_scene.epoch;
+        p->input_frame = s->raw_temporal_input_frames;
         p->scanned = raw;
         p->scans++;
     }
-    if (scan || defocus != p->last_rendered_defocus || !p->render) {
-        g_free(p->render);
-        p->render = g_malloc0(ZR_PDAF_BUF_SIZE);
+    if (scan || defocus != p->last_rendered_defocus || p->rendered_stride != zone || !p->render) {
+        /* Each record overwrites all its bytes. Only a layout change can
+         * leave stale tail data after the final zone. */
+        if (!p->render) {
+            p->render = g_malloc0(ZR_PDAF_BUF_SIZE);
+        } else if (resized || p->rendered_stride != zone) {
+            memset(p->render, 0, ZR_PDAF_BUF_SIZE);
+        }
         for (unsigned i = 0; i < zones; i++) {
             for (unsigned k = 0; k < zone / ZR_PDAF_RECORD; k++) {
                 zr_pdaf_zone_record(&p->zone[i], k, defocus * ZR_PDAF_PHASE_Q8, p->render + i * zone + k * ZR_PDAF_RECORD);
             }
         }
         p->last_rendered_defocus = defocus;
+        p->rendered_stride = zone;
+        p->renders++;
     }
     cpu_physical_memory_write(pa, p->render, ZR_PDAF_BUF_SIZE);
     p->dma_writes++;
@@ -294,7 +332,7 @@ static void zr_pdaf_fill_contrast(NikonZ9State *s, uint64_t entry, int32_t defoc
         return;
     }
     if (memcmp(request, p->cdaf_request, sizeof(request)) || p->cdaf_scanned != raw ||
-        p->cdaf_epoch != s->zr_scene.epoch) {
+        p->cdaf_epoch != s->zr_scene.epoch || p->cdaf_input_frame != s->raw_temporal_input_frames) {
         for (unsigned i = 0; i < 2 * ZR_CDAF_WINDOWS; i++) {
             const uint8_t *w = request + 12 * i;
             ZrCdafWindow rect = { lduw_le_p(w), lduw_le_p(w + 2), lduw_le_p(w + 4), lduw_le_p(w + 6) };
@@ -310,6 +348,7 @@ static void zr_pdaf_fill_contrast(NikonZ9State *s, uint64_t entry, int32_t defoc
         memcpy(p->cdaf_request, request, sizeof(request));
         p->cdaf_scanned = raw;
         p->cdaf_epoch = s->zr_scene.epoch;
+        p->cdaf_input_frame = s->raw_temporal_input_frames;
     }
     uint8_t out[ZR_CDAF_BUF_SIZE] = { 0 };
     for (unsigned i = 0; i < ZR_CDAF_WINDOWS; i++) {
@@ -487,14 +526,17 @@ static char *get_zr_pdaf_state(Object *obj, Error **errp)
         ",\"last_buf\":\"0x%" PRIx64 "\",\"af_state\":\"0x%x\",\"af_ready\":%u"
         ",\"blocker\":\"0x%x\",\"af_flags\":\"0x%x\""
         ",\"m55_cnt\":%u,\"m55_valid\":%u,\"m55_center\":\"0x%04x\""
-        ",\"zones\":%u,\"scans\":%" PRIu64 ",\"contrast_writes\":%" PRIu64 "}",
+        ",\"zones\":%u,\"scans\":%" PRIu64 ",\"contrast_writes\":%" PRIu64
+        ",\"renders\":%" PRIu64 ",\"zone_bytes\":%u,\"filled_ns\":%" PRId64
+        ",\"ns_per_us\":%u}",
         s->zr_pdaf.enabled ? "true" : "false",
         s->zr_pdaf.nor_framed ? "true" : "false",
         s->zr_pdaf.frames, s->zr_pdaf.dma_writes, s->zr_pdaf.stripe_events, s->zr_pdaf.stripe_acks,
         s->zr_pdaf.target_focus_pos, s->zr_lens_af_state.focus_pos,
         s->zr_pdaf.last_defocus, s->zr_pdaf.last_contrast,
         s->zr_pdaf.last_buf_pa, af_state, af_ready, blocker, af_flags,
-        m55_cnt, m55_valid, m55_center, s->zr_pdaf.cols * s->zr_pdaf.rows, s->zr_pdaf.scans, s->zr_pdaf.cdaf_writes);
+        m55_cnt, m55_valid, m55_center, s->zr_pdaf.cols * s->zr_pdaf.rows, s->zr_pdaf.scans, s->zr_pdaf.cdaf_writes,
+        s->zr_pdaf.renders, s->zr_pdaf.rendered_stride, s->zr_pdaf.filled_ns, zr_pdaf_ns_per_us());
 }
 
 #endif /* ZR_PDAF_IMPL_DONE */

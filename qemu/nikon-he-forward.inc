@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "nikon-he-parallel.h"
 using V=std::vector<int32_t>;
 using Bytes=std::vector<uint8_t>;
 using Bands=std::array<V,26>;
@@ -118,27 +119,27 @@ static std::array<V,4> mosaic_transform(const Bytes &raw,unsigned w,unsigned h,
         return inverse[v];
     };
     auto at=[&](unsigned x,unsigned y){return size_t(y)*cols+x;};
-    for(unsigned y=0;y<rows;y++)for(unsigned x=0;x<cols;x++) {
+    wl_he::parallel_rows(rows,64,[&](size_t first,size_t last){for(unsigned y=first;y<last;y++)for(unsigned x=0;x<cols;x++) {
         gu[at(x,y)]=sample(2*x+1,2*y);gd[at(x,y)]=sample(2*x,2*y+1);
-    }
-    for(unsigned y=0;y<rows;y++)for(unsigned x=0;x<cols;x++) {
+    }});
+    wl_he::parallel_rows(rows,64,[&](size_t first,size_t last){for(unsigned y=first;y<last;y++)for(unsigned x=0;x<cols;x++) {
         unsigned l=x?x-1:0,r=std::min(x+1,cols-1),up=y?y-1:0,dn=std::min(y+1,rows-1);size_t i=at(x,y);
         ll[i]=sample(2*x,2*y)-floor_div(int64_t(gd[at(x,up)])+gu[i]+gd[i]+gu[at(l,y)],2);
         hl[i]=sample(2*x+1,2*y+1)-floor_div(int64_t(gd[at(r,y)])+gd[i]+gu[i]+gu[at(x,dn)],2);
-    }
-    for(unsigned y=0;y<rows;y++)for(unsigned x=0;x<cols;x++) {
+    }});
+    wl_he::parallel_rows(rows,64,[&](size_t first,size_t last){for(unsigned y=first;y<last;y++)for(unsigned x=0;x<cols;x++) {
         unsigned r=std::min(x+1,cols-1),up=y?y-1:0;size_t i=at(x,y);
         pred[i]=gu[i]+floor_div(int64_t(ll[i])+hl[i]+ll[at(r,y)]+hl[at(x,up)],3);
-    }
-    for(unsigned y=0;y<rows;y++)for(unsigned x=0;x<cols;x++) {
+    }});
+    wl_he::parallel_rows(rows,64,[&](size_t first,size_t last){for(unsigned y=first;y<last;y++)for(unsigned x=0;x<cols;x++) {
         unsigned l=x?x-1:0,dn=std::min(y+1,rows-1);size_t i=at(x,y);
         hh[i]=gd[i]+floor_div(int64_t(ll[i])+hl[i]+hl[at(l,y)]+ll[at(x,dn)],3)
             -floor_div(int64_t(pred[at(l,y)])+pred[i]+pred[at(l,dn)]+pred[at(x,dn)],2);
-    }
-    for(unsigned y=0;y<rows;y++)for(unsigned x=0;x<cols;x++) {
+    }});
+    wl_he::parallel_rows(rows,64,[&](size_t first,size_t last){for(unsigned y=first;y<last;y++)for(unsigned x=0;x<cols;x++) {
         unsigned r=std::min(x+1,cols-1),up=y?y-1:0;size_t i=at(x,y);
         lh[i]=pred[i]+floor_div(int64_t(hh[i])+hh[at(r,y)]+hh[at(x,up)]+hh[at(r,up)],3);
-    }
+    }});
     return {std::move(lh),std::move(ll),std::move(hh),std::move(hl)};
 }
 
@@ -146,9 +147,9 @@ static std::vector<Bands> wavelet_rows(const std::array<V,4> &planes,unsigned w,
     unsigned cols=w/2,rows=h/2,n=cols,precincts=(rows+1)/2;
     auto ng=group_counts(cols);std::vector<Bands> result(precincts);
     const unsigned offsets[4]={0,6,12,13},b_offsets[4]={19,21,23,24};
-    for(unsigned component=0;component<4;component++) {
+    wl_he::parallel_rows(precincts,16,[&](size_t first,size_t last){for(unsigned component=0;component<4;component++) {
         V low(n),high(n);
-        for(unsigned p=0;p<precincts;p++) {
+        for(unsigned p=first;p<last;p++) {
             unsigned even=p*2,odd=std::min(even+1,rows-1),next=even+2<rows?even+2:even;
             // Missing final odd row is repeated only in the suppressed band.
             if(component==2) {
@@ -168,11 +169,13 @@ static std::vector<Bands> wavelet_rows(const std::array<V,4> &planes,unsigned w,
             for(unsigned j=0;j<6;j++){a[j].resize(ng[j]*4);result[p][offsets[component]+j]=std::move(a[j]);}
             for(unsigned j=0;j<2;j++){b[j].resize(((cols+7)/8)*4);result[p][b_offsets[component]+j]=std::move(b[j]);}
         }
-    }
+    }});
     return result;
 }
 
-static unsigned bit_width(unsigned v){unsigned n=0;while(v){v>>=1;++n;}return n;}
+static unsigned bit_width(unsigned v) {
+    return v ? sizeof(v)*8-__builtin_clz(v) : 0;
+}
 static const unsigned SCALE[15]={87381,74898,69905,67650,66576,66052,65793,65664,65600,65568,65552,65544,65540,65538,65537};
 
 static void encode_band(const V &v,unsigned gtli,const std::vector<uint8_t> &previous,
@@ -182,10 +185,14 @@ static void encode_band(const V &v,unsigned gtli,const std::vector<uint8_t> &pre
     target.resize(v.size()/4);
     if(previous.size()!=target.size())throw std::runtime_error("prediction group shape");
     for(size_t i=0;i<v.size();i+=4) {
-        uint32_t magnitude[4];unsigned maximum=0;
+        auto &magnitude=codes[i/4];
+        unsigned maximum=0;
         for(unsigned k=0;k<4;k++)maximum=std::max(maximum,unsigned(std::abs(v[i+k])));
         unsigned g=std::max(gtli,bit_width((maximum+8)/16));
         if(g>15)throw std::runtime_error("coefficient precision overflow");
+        // Zero bit planes imply four zero magnitudes (value-initialized in
+        // codes). The group's prediction still goes into sig and gcli.
+        if(g==gtli){target[i/4]=gtli;continue;}
         for(unsigned iteration=0;iteration<4;iteration++) {
             unsigned bc=g>gtli?g-gtli:0,max_code=bc?((1u<<bc)-1):0,observed=0;
             uint64_t denominator=bc?(uint64_t(SCALE[bc-1])*16<<gtli):1;
@@ -198,9 +205,7 @@ static void encode_band(const V &v,unsigned gtli,const std::vector<uint8_t> &pre
             if(actual==g)break;
             g=actual;
         }
-        unsigned bc=g-gtli;
-        (void)bc;target[i/4]=g;
-        for(unsigned k=0;k<4;k++)codes[i/4][k]=magnitude[k];
+        target[i/4]=g;
     }
     for(size_t base=0;base<target.size();base+=8) {
         size_t n=std::min(size_t(8),target.size()-base);bool baseline=true;
@@ -213,12 +218,13 @@ static void encode_band(const V &v,unsigned gtli,const std::vector<uint8_t> &pre
             else if(g-m<=threshold)u=2*(g-m);
             else u=g-gtli;
             if(u>31)throw std::runtime_error("prediction unary bound");
-            for(unsigned j=0;j<u;j++)gcli.write(1,1);
-            gcli.write(0,1);
+            if(u>23){gcli.write(0xff,8);u-=8;}
+            gcli.write(((1u<<u)-1)<<1,u+1);
         }
     }
     for(size_t group=0;group<codes.size();group++) {
         unsigned bc=target[group]-gtli;const auto &magnitude=codes[group];
+        if(!bc)continue;
         for(unsigned plane=bc;plane;plane--) {
             unsigned nibble=0;
             for(unsigned k=0;k<4;k++)nibble=(nibble<<1)|((magnitude[k]>>(plane-1))&1);
@@ -286,26 +292,44 @@ static Bytes encode_frame(const Bytes &raw,unsigned w,unsigned h,
         }
         auto planes=mosaic_transform(raw,w,h,header,pih);auto coefficients=wavelet_rows(planes,w,h);
         Bytes output;unsigned selected=0;
-        for(unsigned bp=0;bp<=15;bp++) {
-            std::vector<Bytes> packets;size_t required=header.size()+2+(coefficients.size()-1)/16*6;
-            History history;
-            for(size_t p=0;p<coefficients.size();p++) {
-                if(p%16==0)for(auto &row:history)row.clear();
-                packets.push_back(encode_precinct(coefficients[p],w,bp,gains,history));required+=packets.back().size();
-            }
-            if(capacity && required>capacity)continue;
+        const size_t fixed=header.size()+2+(coefficients.size()-1)/16*6;
+        auto encode=[&](unsigned bp,std::vector<Bytes> &packets) {
+            packets.assign(coefficients.size(),Bytes());
+            // The prediction starts anew every 16 precincts, so the groups do not depend on each other.
+            wl_he::parallel_rows(coefficients.size(),16,[&](size_t first,size_t last){
+                History history;
+                for(size_t p=first;p<last;p++)packets[p]=encode_precinct(coefficients[p],w,bp,gains,history);
+            });
+            size_t required=fixed;for(const auto &packet:packets)required+=packet.size();
+            return required;
+        };
+        // The finest step that fits. A coarser step never needs more room, so the search starts at the
+        // step of the frame before and moves until the boundary is found.
+        static std::atomic<unsigned> last_bp{0};
+        std::vector<Bytes> packets,other;unsigned bp=capacity?std::min(last_bp.load(),15u):0;
+        size_t required=encode(bp,packets);
+        if(capacity && required>capacity) {
+            do{if(++bp>15)throw std::runtime_error("target rate cannot be met");required=encode(bp,packets);}while(required>capacity);
+        } else while(bp) {
+            size_t finer=encode(bp-1,other);
+            if(finer>capacity)break;
+            bp--;required=finer;packets.swap(other);
+        }
+        if(capacity)last_bp=bp;
+        {
             // Spread the fixed-rate filler over the actual precincts. A
             // megabyte-sized final precinct defeats bounded decoder buffers.
             size_t extra=capacity?capacity-required:0;
+            output.reserve(capacity?capacity:required);
             output=header;
             for(size_t p=0;p<packets.size();p++) {
                 size_t filler=extra/packets.size()+(p<extra%packets.size());
-                packets[p].resize(packets[p].size()+filler,0);
-                store(packets[p],0,packets[p].size()-12,3);
+                store(packets[p],0,packets[p].size()+filler-12,3);
                 output.insert(output.end(),packets[p].begin(),packets[p].end());
+                output.insert(output.end(),filler,0);
                 if((p&15)==15 && p+1<packets.size()){put(output,0xff200004,4);put(output,(p+1)/16,2);}
             }
-            put(output,0xff11,2);selected=bp;break;
+            put(output,0xff11,2);selected=bp;
         }
         if(output.empty() || (capacity && output.size()!=capacity))throw std::runtime_error("target rate cannot be met");
         store(output,pih+4,output.size(),4);

@@ -14,6 +14,10 @@
  * The functional peer acknowledges every command with {ch, cmd, 0...}
  * (status word2 = 0 = success).  Commands are logged in zr-audio-dsp-state.
  */
+#include "nikon-zr-pcm-float.h"
+#include "nikon-zr-aac-decode.h"
+#include "nikon-zr-aac-encode.h"
+
 #define ZR_ADSP_CSR      0x1b800000ULL
 #define ZR_ADSP_MAILBOX  0x1b802000ULL
 #define ZR_ADSP_IRQ_TX   86
@@ -40,7 +44,16 @@ typedef struct ZrAudioDsp {
     char first[ZR_ADSP_LOG][96];
     unsigned first_n;
     uint32_t last_invalid_off, last_invalid_val;
-    uint64_t pcm_jobs, aac_jobs, aac_tone_jobs, job_rejects;
+    uint64_t pcm_jobs, aac_jobs, aac_silent_jobs, job_rejects;
+    uint64_t float_jobs, unmodelled;
+    char last_unmodelled[96];
+    uint64_t aac_decode_jobs, aac_decode_errors, pcm_expand_jobs;
+    ZrAacDecoder aac;
+    ZrAacEncoder aac_encoder;
+    bool aac_adts;
+    float float_peak[2];                       /* of the last float job */
+    float float_gain;                          /* ch3 cmd4 before playback */
+    uint64_t float_play_jobs;
 } ZrAudioDsp;
 
 static void zr_adsp_irq_update(ZrAudioDsp *a)
@@ -132,12 +145,33 @@ static void zr_adsp_log(ZrAudioDsp *a, const uint32_t *w, unsigned n)
 /* ---- functional audio jobs (ZR C2.00 buffer owners, see header) ----------
  * ch2 cmd3 {in_bytes, out_bytes}: 32-bit PCM -> packed 24-bit LE (the LPCM of
  *   the R3D/MOV audio track); input/output buffers are +0/+0x10 of the ARM
- *   client struct a031390e8 (DSP shared work RAM).
- * ch1 cmd3: AAC encoder step; the ARM copies reply word2 bytes from the output
- *   buffer *a02fea178 and adds ADTS.  A silent AAC-LC stereo raw frame is
- *   produced (real AAC encoding is not modelled). */
+ *   client struct a031390e8 (DSP shared work RAM). Playback of LPCM uses the
+ *   same command in the other direction: packed 24-bit -> 32-bit, 4/3 the size.
+ * ch3: 32-bit float recording (ARM 40ea7328, 40ea9388).
+ *   cmd4 open {0x8000 history bytes, 20.0, -4.0, 0, 1}: two numbers and two switches
+ *     of the calibration table, only passed on by the ARM.
+ *   cmd3 {in_bytes, out_bytes, 5, 43.0, state, ..}: 43.0 is an entry of the same table,
+ *     chosen by the input mode; probably the dB between the two gain paths. Input is
+ *     a03139188 +0: 4 x int32 a frame, taken as two stereo pairs. The history of
+ *     2048 frames is in front of the new samples: the DSP can look ahead (first
+ *     block: zeroed and left out of out_bytes). Output +8: float32 L, R. Reply word5
+ *     is a state byte for each channel; the ARM gives it back in the next job.
+ *   cmd5: words 3..8 of the reply are floats. The ARM keeps the largest magnitude
+ *     and maps it to a gain in 1 dB steps: linear peaks, over 1.0 is possible.
+ *   HW ONLY: how the DSP joins the paths. Not in the ARM code: which pair has the
+ *     high gain, the level of the switch, its ramp, and what the state means. Quiet
+ *     sound (up to -45 dBFS) of eight takes from cameras lies on one grid of 2^-22 x
+ *     27.000 dB, so a single path with a fixed factor makes it; no loud take is known.
+ *     Here the first pair is converted at unity (full scale 1.0, the level of the
+ *     AAC input), the other is not used, and the state never changes.
+ *   Playback of a float track is cmd3 with equal sizes, see nikon-zr-pcm-float.h.
+ * ch1 cmd1/2/3: AAC encoder, see nikon-zr-aac-encode.h. The ARM copies reply
+ *   word2 bytes from the output buffer *a02fea178, and before them the seven
+ *   bytes of *a02fea1a0 when it opened the encoder with ADTS.
+ * ch1 cmd4/5/6: AAC decoder for proxy playback, see nikon-zr-aac-decode.h. */
 #define ZR_ADSP_CH2_CLIENT 0xa031390e8ULL
 #define ZR_ADSP_CH1_OUTPUT 0xa02fea178ULL
+#define ZR_ADSP_CH3_CLIENT 0xa03139188ULL
 
 static bool zr_adsp_ptr(uint64_t at, uint64_t *out)
 {
@@ -157,13 +191,20 @@ static void zr_adsp_pack24(ZrAudioDsp *a, uint32_t in_bytes, uint32_t out_bytes)
 {
     uint64_t in, out;
     if (!zr_adsp_ptr(ZR_ADSP_CH2_CLIENT, &in) || !zr_adsp_ptr(ZR_ADSP_CH2_CLIENT + 0x10, &out) ||
-        !in_bytes || in_bytes > 0x40000 || out_bytes != in_bytes / 4 * 3) {
+        !in_bytes || in_bytes > 0x40000 ||
+        (out_bytes != in_bytes / 4 * 3 && (in_bytes % 3 || out_bytes != in_bytes / 3 * 4))) {
         a->job_rejects++;
         return;
     }
     g_autofree uint8_t *src = g_malloc(in_bytes);
     g_autofree uint8_t *dst = g_malloc(out_bytes);
     address_space_read(&address_space_memory, in, MEMTXATTRS_UNSPECIFIED, src, in_bytes);
+    if (out_bytes > in_bytes) {
+        zr_pcm_expand24(src, in_bytes, dst);
+        address_space_write(&address_space_memory, out, MEMTXATTRS_UNSPECIFIED, dst, out_bytes);
+        a->pcm_expand_jobs++;
+        return;
+    }
     for (uint32_t i = 0, o = 0; i + 3 < in_bytes; i += 4, o += 3) {
         dst[o] = src[i + 1];
         dst[o + 1] = src[i + 2];
@@ -173,64 +214,97 @@ static void zr_adsp_pack24(ZrAudioDsp *a, uint32_t in_bytes, uint32_t out_bytes)
     a->pcm_jobs++;
 }
 
-#include "nikon-zr-audio-tone.h"
-
-/* ARM AAC loop 402be6c0 copies one 1024-frame stereo PCM block to
- * *a02fea170 + 0x804 before ch1 cmd3; [a02fea1d8] selects 16/24/32-bit
- * samples (0x1000/0x1800/0x2000 bytes). Returns the block level in dBFS
- * (-200 when the block cannot be read). */
-#define ZR_ADSP_CH1_INPUT 0xa02fea170ULL
-#define ZR_ADSP_CH1_FORMAT 0xa02fea1d8ULL
-static double zr_adsp_aac_input_dbfs(void)
+static void zr_adsp_float_play(ZrAudioDsp *a, uint32_t bytes)
 {
-    uint64_t in;
-    uint32_t fmt = 0;
-    if (!zr_adsp_ptr(ZR_ADSP_CH1_INPUT, &in) ||
-        address_space_read(&address_space_memory, ZR_ADSP_CH1_FORMAT, MEMTXATTRS_UNSPECIFIED, &fmt, 4) != MEMTX_OK) {
-        return -200;
+    uint64_t in, out;
+    g_autofree uint8_t *src = g_malloc(0x40000), *dst = g_malloc(0x40000);
+    if (bytes > 0x40000 || !zr_adsp_ptr(ZR_ADSP_CH3_CLIENT, &in) ||
+        !zr_adsp_ptr(ZR_ADSP_CH3_CLIENT + 8, &out) ||
+        address_space_read(&address_space_memory, in, MEMTXATTRS_UNSPECIFIED, src, bytes) != MEMTX_OK ||
+        !zr_pcm_from_float(src, bytes, a->float_gain, dst) ||
+        address_space_write(&address_space_memory, out, MEMTXATTRS_UNSPECIFIED, dst, bytes) != MEMTX_OK) {
+        a->job_rejects++;
+        return;
     }
-    fmt = le32_to_cpu(fmt);
-    unsigned width = fmt == 1 ? 3 : fmt == 2 ? 4 : 2, n = 2048;
-    g_autofree uint8_t *pcm = g_malloc(n * width);
-    if (address_space_read(&address_space_memory, in + 0x804, MEMTXATTRS_UNSPECIFIED, pcm, n * width) != MEMTX_OK) {
-        return -200;
-    }
-    double sum = 0;
-    for (unsigned i = 0; i < n; i++) {
-        const uint8_t *p = pcm + i * width;
-        int32_t v = width == 2 ? (int16_t)lduw_le_p(p) << 16 :
-                    width == 3 ? (int32_t)((uint32_t)p[0] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 24) :
-                    (int32_t)ldl_le_p(p);
-        double x = v / 2147483648.0;
-        sum += x * x;
-    }
-    return sum > 0 ? 10 * log10(sum / n) + 3.01 /* sine RMS -> peak dBFS */ : -200;
+    a->float_play_jobs++;
 }
 
-/* Real AAC encoding is not modelled. To make the proxy's audio path audible,
- * a block with mic signal gets a pre-encoded 937.5 Hz test tone at the nearest
- * level (-48..-12 dBFS, 6 dB steps); silence stays a silent AAC frame. */
-static uint32_t zr_adsp_aac_frame(ZrAudioDsp *a)
+static void zr_adsp_float32(ZrAudioDsp *a, uint32_t in_bytes, uint32_t out_bytes)
 {
-    static const uint8_t silent[] = { 0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80 };
-    uint64_t out;
-    if (!zr_adsp_ptr(ZR_ADSP_CH1_OUTPUT, &out)) {
+    uint64_t in, out;
+    uint32_t skip = in_bytes / 2 - out_bytes;      /* history of the first block */
+    if (in_bytes == out_bytes) {                   /* the other direction */
+        zr_adsp_float_play(a, in_bytes);
+        return;
+    }
+    if (!zr_adsp_ptr(ZR_ADSP_CH3_CLIENT, &in) || !zr_adsp_ptr(ZR_ADSP_CH3_CLIENT + 8, &out) ||
+        !out_bytes || in_bytes > 0x40000 || (in_bytes & 15) || (out_bytes & 7) ||
+        out_bytes > in_bytes / 2) {
+        a->job_rejects++;
+        return;
+    }
+    g_autofree uint8_t *src = g_malloc(in_bytes);
+    g_autofree uint8_t *dst = g_malloc(out_bytes);
+    address_space_read(&address_space_memory, in, MEMTXATTRS_UNSPECIFIED, src, in_bytes);
+    a->float_peak[0] = a->float_peak[1] = 0;
+    for (uint32_t o = 0; o < out_bytes; o += 8) {
+        const uint8_t *frame = src + (skip + o) * 2;
+        for (unsigned side = 0; side < 2; side++) {
+            union { float f; uint32_t u; } v = { .f = (int32_t)ldl_le_p(frame + side * 4) / 2147483648.0f };
+            stl_le_p(dst + o + side * 4, v.u);
+            a->float_peak[side] = MAX(a->float_peak[side], fabsf(v.f));
+        }
+    }
+    address_space_write(&address_space_memory, out, MEMTXATTRS_UNSPECIFIED, dst, out_bytes);
+    a->float_jobs++;
+}
+
+/* ARM AAC loop 402be6c0 copies one block of 1024 stereo samples to
+ * *a02fea170 + 0x804 before ch1 cmd3. */
+#define ZR_ADSP_CH1_INPUT  0xa02fea170ULL
+#define ZR_ADSP_CH1_HEADER 0xa02fea1a0ULL
+static uint32_t zr_adsp_aac_frame(ZrAudioDsp *a, uint32_t *error)
+{
+    uint8_t pcm[ZR_AAC_BLOCK * 2 * 4], data[ZR_AAC_MAX_OUTPUT], header[7];
+    uint64_t in, out, adts;
+    uint32_t size = ZR_AAC_BLOCK * 2 * a->aac_encoder.width, bytes;
+    *error = 1;
+    if (!a->aac_encoder.open || !zr_adsp_ptr(ZR_ADSP_CH1_INPUT, &in) || !zr_adsp_ptr(ZR_ADSP_CH1_OUTPUT, &out) ||
+        (a->aac_adts && !zr_adsp_ptr(ZR_ADSP_CH1_HEADER, &adts)) ||
+        address_space_read(&address_space_memory, in + 0x804, MEMTXATTRS_UNSPECIFIED, pcm, size) != MEMTX_OK ||
+        !(bytes = zr_aac_encode(&a->aac_encoder, pcm, data)) ||
+        address_space_write(&address_space_memory, out, MEMTXATTRS_UNSPECIFIED, data, bytes) != MEMTX_OK) {
         a->job_rejects++;
         return 0;
     }
-    double db = zr_adsp_aac_input_dbfs();
-    const uint8_t *frame = silent;
-    uint32_t len = sizeof(silent);
-    if (db > -51) {
-        int idx = (int)lround((db + 48) / 6);
-        idx = idx < 0 ? 0 : idx > 6 ? 6 : idx;
-        frame = zr_adsp_tone_frames[idx];
-        len = zr_adsp_tone_len[idx];
-        a->aac_tone_jobs++;
+    if (a->aac_adts) {
+        zr_aac_adts(bytes, header);
+        address_space_write(&address_space_memory, adts, MEMTXATTRS_UNSPECIFIED, header, sizeof(header));
     }
-    address_space_write(&address_space_memory, out, MEMTXATTRS_UNSPECIFIED, frame, len);
     a->aac_jobs++;
-    return len;
+    a->aac_silent_jobs += buffer_is_zero(pcm, size);
+    *error = 0;
+    return bytes;
+}
+
+#define ZR_ADSP_CH1_DEC_INPUT  0xa02fea188ULL
+#define ZR_ADSP_CH1_DEC_OUTPUT 0xa02fea190ULL
+static void zr_adsp_aac_decode(ZrAudioDsp *a, uint32_t bytes, uint32_t reply[9])
+{
+    uint8_t data[ZR_AAC_MAX_INPUT], pcm[ZR_AAC_PCM_BYTES];
+    uint64_t in, out;
+    if (!bytes || bytes > sizeof(data) || !zr_adsp_ptr(ZR_ADSP_CH1_DEC_INPUT, &in) ||
+        !zr_adsp_ptr(ZR_ADSP_CH1_DEC_OUTPUT, &out) ||
+        address_space_read(&address_space_memory, in, MEMTXATTRS_UNSPECIFIED, data, bytes) != MEMTX_OK ||
+        !zr_aac_decode(&a->aac, data, bytes, pcm) ||
+        address_space_write(&address_space_memory, out, MEMTXATTRS_UNSPECIFIED, pcm, sizeof(pcm)) != MEMTX_OK) {
+        a->aac_decode_errors++;
+        reply[4] = 1;
+        return;
+    }
+    a->aac_decode_jobs++;
+    reply[2] = bytes;
+    reply[3] = sizeof(pcm);
 }
 
 static void zr_adsp_command(ZrAudioDsp *a, unsigned slot)
@@ -245,8 +319,30 @@ static void zr_adsp_command(ZrAudioDsp *a, unsigned slot)
     uint32_t reply[9] = { w[0], n > 1 ? w[1] : 0 };
     if (w[0] == 2 && n > 3 && w[1] == 3) {
         zr_adsp_pack24(a, w[2], w[3]);         /* reply status 0 */
+    } else if (w[0] == 3 && n > 3 && w[1] == 3) {
+        zr_adsp_float32(a, w[2], w[3]);
+        reply[5] = n > 6 ? w[6] : 0;           /* state of the two channels: no switch */
+    } else if (w[0] == 3 && n > 2 && w[1] == 4) {
+        memcpy(&a->float_gain, &w[2], sizeof(a->float_gain));
+    } else if (w[0] == 3 && n > 1 && w[1] == 5) {
+        memcpy(&reply[3], a->float_peak, sizeof(a->float_peak));
+    } else if (w[0] == 1 && n > 8 && w[1] == 1) {
+        a->aac_adts = w[6] == 2;
+        reply[2] = !zr_aac_encoder_open(&a->aac_encoder, w[7], w[8]);     /* 0 = opened */
+    } else if (w[0] == 1 && n > 1 && w[1] == 2) {
+        a->aac_encoder.open = false;
     } else if (w[0] == 1 && n > 1 && w[1] == 3) {
-        reply[2] = zr_adsp_aac_frame(a);       /* word2 = encoded bytes */
+        reply[2] = zr_adsp_aac_frame(a, &reply[3]);
+    } else if (w[0] == 1 && n > 1 && w[1] == 4) {
+        zr_aac_open(&a->aac);                  /* a failed open fails the first frame */
+    } else if (w[0] == 1 && n > 1 && w[1] == 5) {
+        zr_aac_close(&a->aac);
+    } else if (w[0] == 1 && n > 2 && w[1] == 6) {
+        zr_adsp_aac_decode(a, w[2], reply);
+    } else if (n > 1 && (w[1] == 3 || w[1] == 6)) {
+        /* A data job that is only acknowledged leaves its output untouched. */
+        a->unmodelled++;
+        snprintf(a->last_unmodelled, sizeof(a->last_unmodelled), "%x,%x,%x,%x", w[0], w[1], w[2], w[3]);
     }
     zr_adsp_queue(a, reply);
 }
@@ -268,6 +364,8 @@ static bool zr_adsp_access(NikonZ9State *s, hwaddr addr, uint64_t *value,
                 a->booted = 0;
                 a->rx_pending = a->tx_pending = a->tx_scheduled = false;
                 a->q_count = 0;
+                zr_aac_close(&a->aac);
+                a->aac_encoder.open = false;
                 timer_del(a->rx_timer);
                 timer_del(a->tx_timer);
                 zr_adsp_irq_update(a);
@@ -419,10 +517,10 @@ static char *get_zr_audio_dsp_state(Object *obj, Error **errp)
     GString *o = g_string_new(NULL);
     g_string_append_printf(o, "{\"enabled\":true,\"booted\":%u,\"reset\":%u,\"boots\":%" PRIu64
         ",\"commands\":%" PRIu64 ",\"replies\":%" PRIu64 ",\"acks\":%" PRIu64 ",\"tx_acks\":%" PRIu64
-        ",\"pcm_jobs\":%" PRIu64 ",\"aac_jobs\":%" PRIu64 ",\"aac_tone_jobs\":%" PRIu64 ",\"job_rejects\":%" PRIu64 ",\"queued\":%u,\"rx_pending\":%s,\"ready_writes\":%" PRIu64 ",\"invalid\":%" PRIu64
+        ",\"pcm_jobs\":%" PRIu64 ",\"aac_jobs\":%" PRIu64 ",\"aac_silent_jobs\":%" PRIu64 ",\"aac_decode_jobs\":%" PRIu64 ",\"aac_decode_errors\":%" PRIu64 ",\"pcm_expand_jobs\":%" PRIu64 ",\"float_jobs\":%" PRIu64 ",\"float_play_jobs\":%" PRIu64 ",\"unmodelled\":%" PRIu64 ",\"last_unmodelled\":\"%s\",\"job_rejects\":%" PRIu64 ",\"queued\":%u,\"rx_pending\":%s,\"ready_writes\":%" PRIu64 ",\"invalid\":%" PRIu64
         ",\"last_invalid\":\"%x=%x\",\"log\":[",
         a->booted, a->reset, a->boots, a->commands, a->replies, a->acks, a->tx_acks,
-        a->pcm_jobs, a->aac_jobs, a->aac_tone_jobs, a->job_rejects, a->q_count,
+        a->pcm_jobs, a->aac_jobs, a->aac_silent_jobs, a->aac_decode_jobs, a->aac_decode_errors, a->pcm_expand_jobs, a->float_jobs, a->float_play_jobs, a->unmodelled, a->last_unmodelled, a->job_rejects, a->q_count,
         a->rx_pending ? "true" : "false", a->ready_writes, a->invalid,
         a->last_invalid_off, a->last_invalid_val);
     unsigned n = MIN(a->log_head, ZR_ADSP_LOG);

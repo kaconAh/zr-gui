@@ -12,6 +12,7 @@
 
 #include <dirent.h>
 #include <math.h>
+#include "nikon-zr-lutchart.h"
 
 #define ZR_SCENE_MAX_FACES 8
 #define ZR_SCENE_SYNTH_W 1200U
@@ -165,9 +166,8 @@ static bool zr_scene_ensure_buffer(NikonZ9State *s, unsigned w, unsigned h,
         nikon_raw_pixels_free(s->raw_pixels);
         s->raw_pixels = NULL;
     }
-    uint8_t *zeros = g_malloc0((size_t)w * h * 2);
-    NikonRawPixels *p = nikon_raw_pixels_new(zeros, w, h, black, white);
-    g_free(zeros);
+    /* Each accepted source fills every sample before returning. */
+    NikonRawPixels *p = nikon_raw_pixels_alloc(w, h, black, white);
     if (!p) {
         return false;
     }
@@ -210,13 +210,9 @@ static int zr_scene_str_cmp(const void *a, const void *b)
     return strcmp(sa, sb);
 }
 
+/* A directory without frames leaves the running sequence untouched. */
 static bool zr_scene_scan_seq(NikonZ9State *s, const char *dir_path)
 {
-    if (s->zr_scene.seq_paths) {
-        g_ptr_array_free(s->zr_scene.seq_paths, true);
-        s->zr_scene.seq_paths = NULL;
-    }
-    s->zr_scene.seq_index = 0;
     DIR *d = opendir(dir_path);
     if (!d) {
         return false;
@@ -235,6 +231,10 @@ static bool zr_scene_scan_seq(NikonZ9State *s, const char *dir_path)
         return false;
     }
     g_ptr_array_sort(arr, zr_scene_str_cmp);
+    if (s->zr_scene.seq_paths) {
+        g_ptr_array_free(s->zr_scene.seq_paths, true);
+    }
+    s->zr_scene.seq_index = 0;
     s->zr_scene.seq_paths = arr;
     return true;
 }
@@ -308,6 +308,15 @@ static bool zr_scene_render(NikonZ9State *s, uint64_t now_ns)
         return true;
     }
 
+    /* An unsupported request must leave the previous scene's buffer intact. */
+    if (strcmp(spec, "gray-wedge") && strcmp(spec, "ramp") && strcmp(spec, "color-bars") &&
+        !g_str_has_prefix(spec, "clip-") && !g_str_has_prefix(spec, "underexposed") &&
+        !g_str_has_prefix(spec, "solid:") && !g_str_has_prefix(spec, "motion") &&
+        !g_str_has_prefix(spec, "noise") && !g_str_has_prefix(spec, "flash") &&
+        !g_str_has_prefix(spec, "sweep") && !g_str_has_prefix(spec, "faces") &&
+        strcmp(spec, "lutchart")) {
+        return false;
+    }
     unsigned w = ZR_SCENE_SYNTH_W, h = ZR_SCENE_SYNTH_H;
     if (!zr_scene_ensure_buffer(s, w, h, 0, 16383)) {
         return false;
@@ -452,6 +461,54 @@ static bool zr_scene_render(NikonZ9State *s, uint64_t now_ns)
                 zr_scene_set_cell(samples, w, cx, cy, lin, lin, lin);
             }
         }
+    } else if (strcmp(spec, "lutchart") == 0) {
+        /* A new number for every RAW frame, modulo 256. */
+        for (unsigned cy = 0; cy < ch; cy++) {
+            for (unsigned cx = 0; cx < cw; cx++) {
+                uint8_t c[3];
+                zr_lutchart_cell((unsigned)s->zr_scene.frames, cx, cy, c);
+                zr_scene_set_cell(samples, w, cx, cy, zr_scene_srgb_lut[c[0]],
+                                  zr_scene_srgb_lut[c[1]], zr_scene_srgb_lut[c[2]]);
+            }
+        }
+    } else if (g_str_has_prefix(spec, "sweep")) {
+        /* Exposure sweep for scopes: the whole frame travels from deep
+         * underexposure to hard clipping and back, in linear light, so the
+         * histogram, waveform, zebra and false colour see every level.
+         * sweep[:period_s], default 20 s of guest time, -6 EV .. +4 EV.
+         * Top: smooth ramp. Middle: 16 grey steps. Bottom: colour patches.
+         * A thin mid-grey bar crosses the frame once per period. */
+        static const uint8_t patch[6][3] = {
+            {200, 60, 50}, {60, 170, 70}, {50, 80, 200},
+            {210, 160, 130}, {220, 210, 60}, {128, 128, 128}
+        };
+        double period_s = 20.0;
+        const char *colon = strchr(spec, ':');
+        if (colon) { period_s = CLAMP(atof(colon + 1), 2.0, 600.0); }
+        double phase = fmod((double)now_ns * 1e-9, period_s) / period_s;
+        double tri = phase < 0.5 ? phase * 2.0 : 2.0 - phase * 2.0;
+        double gain = pow(2.0, -6.0 + 10.0 * tri);
+        unsigned bar = (unsigned)(phase * cw), bar_w = MAX(4U, cw / 100);
+        for (unsigned cy = 0; cy < ch; cy++) {
+            unsigned band = cy < ch / 2 ? 0 : cy < ch * 7 / 10 ? 1 : 2;
+            for (unsigned cx = 0; cx < cw; cx++) {
+                uint8_t r, g, b;
+                if (cx >= bar && cx < bar + bar_w) {
+                    r = g = b = 128;
+                } else if (band == 0) {
+                    r = g = b = (uint8_t)(cx * 255 / (cw - 1));
+                } else if (band == 1) {
+                    r = g = b = (uint8_t)((cx * 16 / cw) * 17);
+                } else {
+                    const uint8_t *c = patch[MIN(5U, cx * 6 / cw)];
+                    r = c[0]; g = c[1]; b = c[2];
+                }
+                zr_scene_set_cell(samples, w, cx, cy,
+                    (uint16_t)MIN(16383.0, zr_scene_srgb_lut[r] * gain),
+                    (uint16_t)MIN(16383.0, zr_scene_srgb_lut[g] * gain),
+                    (uint16_t)MIN(16383.0, zr_scene_srgb_lut[b] * gain));
+            }
+        }
     } else if (g_str_has_prefix(spec, "faces")) {
         const char *colon = strchr(spec, ':');
         zr_scene_parse_faces(s, colon ? colon + 1 : NULL);
@@ -511,6 +568,9 @@ static bool zr_scene_apply(NikonZ9State *s, const char *value, Error **errp)
             }
             s->raw_pixels = s->zr_scene.fixture_backup;
             s->zr_scene.fixture_backup = NULL;
+            /* rgb_mean and rgb_clip_permille must describe the fixture, not
+             * the scene that was just left. The fixture keeps its own zones. */
+            zr_scene_recompute_stats(s);
             memcpy(s->statistics_means, s->zr_scene.fixture_means, sizeof(s->statistics_means));
             s->statistics_black = s->zr_scene.fixture_black;
             s->statistics_white = s->zr_scene.fixture_white;
@@ -528,26 +588,51 @@ static bool zr_scene_apply(NikonZ9State *s, const char *value, Error **errp)
         return true;
     }
 
+    /* Before any state changes: a mistyped channel is an error, not white. */
+    if (g_str_has_prefix(value, "clip-") &&
+        (!value[5] || !strchr("rgbw", value[5]) || (value[6] && value[6] != ':'))) {
+        error_setg(errp, "zr-scene: use clip-r, clip-g, clip-b or clip-w[:percent], not '%s'", value);
+        return false;
+    }
+
     bool animated = g_str_has_prefix(value, "motion") ||
                     g_str_has_prefix(value, "noise") ||
                     g_str_has_prefix(value, "flash") ||
+                    g_str_has_prefix(value, "sweep") ||
+                    strcmp(value, "lutchart") == 0 ||
                     g_str_has_prefix(value, "seq:");
-    if (g_str_has_prefix(value, "seq:")) {
-        if (!zr_scene_scan_seq(s, value + 4)) {
-            error_setg(errp, "zr-scene: no .raw NZ9RAW1 files found in '%s'", value + 4);
-            return false;
-        }
+    GPtrArray *old_paths = s->zr_scene.seq_paths;
+    unsigned old_index = s->zr_scene.seq_index;
+    s->zr_scene.seq_paths = NULL;
+    s->zr_scene.seq_index = 0;
+    if (g_str_has_prefix(value, "seq:") && !zr_scene_scan_seq(s, value + 4)) {
+        s->zr_scene.seq_paths = old_paths;
+        s->zr_scene.seq_index = old_index;
+        error_setg(errp, "zr-scene: no .raw NZ9RAW1 files found in '%s'", value + 4);
+        return false;
     }
     char *old_spec = s->zr_scene.spec;
     s->zr_scene.spec = g_strdup(value);
     uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     if (!zr_scene_render(s, now)) {
+        if (s->zr_scene.seq_paths) {
+            g_ptr_array_free(s->zr_scene.seq_paths, true);
+        }
+        s->zr_scene.seq_paths = old_paths;
+        s->zr_scene.seq_index = old_index;
         g_free(s->zr_scene.spec);
         s->zr_scene.spec = old_spec;
         error_setg(errp, "zr-scene: invalid or unreadable scene '%s'", value);
         return false;
     }
     g_free(old_spec);
+    if (old_paths) {
+        g_ptr_array_free(old_paths, true);
+    }
+    /* The face injector and PDAF contrast ROI both follow this list. */
+    if (!g_str_has_prefix(value, "faces")) {
+        s->zr_scene.face_count = 0;
+    }
     s->zr_scene.active = true;
     s->zr_scene.animated = animated;
     s->zr_scene.last_tick_ns = now;
@@ -561,7 +646,9 @@ static void zr_scene_tick(NikonZ9State *s)
         return;
     }
     uint64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    if (s->zr_scene.last_tick_ns && now < s->zr_scene.last_tick_ns + 33333333ULL) {
+    uint64_t period = s->raw_tick_ns ? s->raw_tick_ns : 33333333ULL;
+    /* apply rendered the initial frame even if virtual time was zero. */
+    if (now < s->zr_scene.last_tick_ns + period) {
         return;
     }
     if (zr_scene_render(s, now)) {

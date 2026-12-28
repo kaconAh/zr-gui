@@ -179,6 +179,16 @@ static void primary_d980_complete_inputs(NikonZ9State *s, bool continuous_dma)
     }
 }
 
+/* Trace only actual packet attempts, including prompt retries. Source is
+ * the primary timing tick, epoch is the last successful packet sequence. */
+static bool d980_trace_video_receive(NikonZ9State *s)
+{
+    bool packet = video_raw_receive(s);
+    zr_frame_event(s, packet ? "rxok" : "rxmiss", 0, 0, 0, 0, 0, 0, -1,
+                   s->event_timing_ticks, s->video_raw_epoch);
+    return packet;
+}
+
 static bool primary_d980_receive(NikonZ9State *s, bool single_input)
 {
     /* Each original half of the previous input pair retains ownership
@@ -201,11 +211,11 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
         if (s->video_secondary_parallel_model) {
             /* Both configured consumers see this source-clock input. Neither
              * admission retires or overwrites the other's pending output. */
-            bool packet=video_raw_receive(s);
+            bool packet=d980_trace_video_receive(s);
             bool sensor=video_secondary_sensor_receive(s);
             return packet || sensor;
         }
-        return video_secondary_sensor_receive(s) || video_raw_receive(s);
+        return video_secondary_sensor_receive(s) || d980_trace_video_receive(s);
     }
     if (!s->primary_d980_stream_model || (!single_input && !s->event_timing_active) ||
         s->primary_reset_stage || !(s->engine150c_active & 0x4000) ||
@@ -301,6 +311,8 @@ static bool primary_d980_receive(NikonZ9State *s, bool single_input)
 
 static void primary_d980_tick(NikonZ9State *s)
 {
+    zr_frame_event(s, "primary", 0, 0, 0, 0, 0, 0, -1,
+                   s->event_timing_ticks, s->video_raw_epoch);
     if (s->sensor_pool_model || !primary_d980_finite_input_owned(s)) { primary_d980_receive(s, false); }
 }
 

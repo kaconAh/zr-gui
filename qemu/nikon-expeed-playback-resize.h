@@ -23,6 +23,60 @@ static bool playback_span(NikonZ9State *s, uint64_t p, uint64_t n)
     return n && n <= 64 * MiB && dma_ram_range(s, p, n);
 }
 
+/* PLAY writes only the active bytes of each row. Reject disjoint bounding
+ * spans cheaply, then intersect the two ordered sets of active rows. */
+static bool playback_overlaps(uint64_t a, unsigned w, unsigned h, unsigned pitch,
+                              uint64_t b, const WlRawWrite *old, unsigned rows)
+{
+    if (!h || !rows || !preview_overlap(a, (uint64_t)pitch * h,
+                                        b, (uint64_t)old->pitch * rows)) {
+        return false;
+    }
+    if (pitch == w && old->pitch == old->width) {
+        return true;
+    }
+    while (h && rows) {
+        if (preview_overlap(a, w, b, old->width)) {
+            return true;
+        }
+        if (a < b) {
+            a += pitch;
+            h--;
+        } else {
+            b += old->pitch;
+            rows--;
+        }
+    }
+    return false;
+}
+
+static void playback_invalidate_plane(WlRawHistory *history, uint64_t start,
+                                      unsigned w, unsigned h, unsigned pitch)
+{
+    for (unsigned i = 0; i < G_N_ELEMENTS(history->writes); i++) {
+        WlRawWrite *r = &history->writes[i];
+        if (r->id && (playback_overlaps(start, w, h, pitch, r->y, r, r->height) ||
+                      playback_overlaps(start, w, h, pitch, r->uv, r, r->height / 2))) {
+            r->id = 0;
+        }
+    }
+}
+
+/* LCD refresh while a movie plays. The panel rate is not known; 30 Hz is enough
+ * for the live view. During playback the firmware refills a display slot one
+ * clip tick (20 ms at 50p, 16.7 ms at 59.94p) after it has chosen it for the
+ * LCD. A slower scan then reads a slot that already holds a picture from about
+ * 20 pictures later, so the clip flashes, depending on the phase at PLAY. */
+#define PLAYBACK_LCD_PERIOD_NS 16666667
+#define PLAYBACK_LCD_HOLD_NS INT64_C(500000000)
+
+static unsigned playback_scan_period(NikonZ9State *s)
+{
+    bool movie = s->playback_movie_jobs && !s->scan_period_fixed &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->playback_movie_ns < PLAYBACK_LCD_HOLD_NS;
+    return movie ? MIN(s->scan_period_ns, PLAYBACK_LCD_PERIOD_NS) : s->scan_period_ns;
+}
+
 static bool playback_resize_transfer(NikonZ9State *s, uint32_t value)
 {
     const uint32_t *a = s->engine1542_config[1];
@@ -82,6 +136,18 @@ static bool playback_resize_transfer(NikonZ9State *s, uint32_t value)
             continue;
         }
         g_autofree uint8_t *row = g_malloc(MAX(op, ocp));
+        /* A running LUT pass first. This picture gets no record: it is no live view
+         * and nothing says which table it holds. */
+        dsp_pass_advance(s);
+        shown_picture_write(s, SHOWN_BY_LV1, oy, oc, oh, op, sub);
+        nikon_tm_buffer_lost(&s->timing_model, oy, (uint64_t)op * oh);
+        nikon_tm_buffer_lost(&s->timing_model, oc, (uint64_t)ocp * (oh / sub));
+        /* Reusing either plane invalidates the live-view LUT before the
+         * first DMA. A playback frame is not a new preview generation. */
+        if (s->preview_history.enabled) {
+            playback_invalidate_plane(&s->preview_history, oy, ow, oh, op);
+            playback_invalidate_plane(&s->preview_history, oc, ow, oh / sub, ocp);
+        }
         for (unsigned r = 0; r < oh; r++) {
             unsigned sy = capture_nv16_coordinate(f, r, true);
             for (unsigned x = 0; x < ow; x++) {
@@ -102,6 +168,10 @@ static bool playback_resize_transfer(NikonZ9State *s, uint32_t value)
         }
         fprintf(stderr, "Z9_1542_PLAYBACK in=%ux%u y=%" PRIx64 " out=B%u %ux%u y=%" PRIx64
                 " c=%" PRIx64 " pitch=%u; functional nearest resize\n", w, h, py, k, ow, oh, oy, oc, op);
+        if (movie420) {
+            s->playback_movie_jobs++;
+            s->playback_movie_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        }
         done++;
     }
     if (!done && !skipped) {

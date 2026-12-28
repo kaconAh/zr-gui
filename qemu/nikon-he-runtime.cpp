@@ -22,14 +22,15 @@ extern "C" int wl_he_encode14(const uint8_t *packed,size_t bytes,unsigned w,
         if(!packed || !output || !geometry(w,h) || pitch<(w*14+7)/8 ||
            bytes!=uint64_t(pitch)*h || capacity<256 || capacity>32*1024*1024)return 0;
         Bytes raw(uint64_t(w)*h*2);
-        for(unsigned y=0;y<h;y++)for(unsigned x=0;x<w;x++) {
+        wl_he::parallel_rows(h,128,[&](size_t first,size_t last){for(unsigned y=first;y<last;y++)for(unsigned x=0;x<w;x++) {
             size_t at=size_t(y)*pitch+x*14/8;unsigned shift=(x*14)&7;
             uint32_t v=packed[at]|unsigned(packed[at+1])<<8;
             if(shift>2)v|=unsigned(packed[at+2])<<16;
             v=(v>>shift)&16383;size_t dst=(size_t(y)*w+x)*2;
             raw[dst]=v;raw[dst+1]=v>>8;
-        }
+        }});
         auto result=encode_frame(raw,w,h,diagnostic_header(w,h),capacity);
+        if(result.size()!=capacity)return 0;
         std::memcpy(output,result.data(),capacity);return 1;
     }catch(...){return 0;}
 }

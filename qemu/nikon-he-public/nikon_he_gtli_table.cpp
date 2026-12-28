@@ -137,6 +137,10 @@ void set_active_picture_header(const PictureHeader* ph) {
     g_picture_header = ph;
 }
 
+const PictureHeader* active_picture_header() {
+    return g_picture_header;
+}
+
 const uint8_t* lookup_gtli_table(int Bp, int Br) {
     const PictureHeader* ph = g_picture_header;
     if (ph && ph->valid && ph->nbands > 0) {

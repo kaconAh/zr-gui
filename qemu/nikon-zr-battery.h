@@ -23,12 +23,31 @@ static void zr_battery_tick(void *opaque)
             uint32_t stage = pct >= 90 ? 5 : pct >= 70 ? 4 : pct >= 50 ? 3 :
                              pct >= 30 ? 2 : pct >= 10 ? 1 : 0;
             uint32_t src = 0, cur = 0;
+            uint32_t src_type = 0;
+            if (s->zr_p2_inited && s->zr_power.enabled) {
+                src_type = s->zr_power.source_type;
+                uint32_t cut_word = 0;
+                if (address_space_read(&address_space_memory, ZR_POWER_TEMP_CUTOUT_C200,
+                                       MEMTXATTRS_UNSPECIFIED, &cut_word, 4) == MEMTX_OK) {
+                    uint32_t cv = le32_to_cpu(cut_word);
+                    if (cv <= 1u && (cv == 1u) != s->zr_power.thermal_cutout_high) {
+                        zr_power_set_thermal(&s->zr_power, s->zr_power.thermal_step, cv == 1u);
+                    }
+                }
+                if (s->zr_power.interlock_ram_write) {
+                    uint8_t il = s->zr_power.low_power_interlock ? 1u : 0u;
+                    address_space_write(&address_space_memory, ZR_POWER_INTERLOCK_C200,
+                                        MEMTXATTRS_UNSPECIFIED, &il, 1);
+                }
+            }
             address_space_read(&address_space_memory, rec + 0x34, MEMTXATTRS_UNSPECIFIED, &cur, 4);
             if (le32_to_cpu(cur) != pct) {
                 s->zr_battery_writes++;
             }
             pct = cpu_to_le32(pct);
             stage = cpu_to_le32(stage);
+            src_type = cpu_to_le32(src_type);
+            address_space_write(&address_space_memory, rec + 0x04, MEMTXATTRS_UNSPECIFIED, &src_type, 4);
             address_space_write(&address_space_memory, rec + 0x10, MEMTXATTRS_UNSPECIFIED, &src, 4);
             address_space_write(&address_space_memory, rec + 0x20, MEMTXATTRS_UNSPECIFIED, &stage, 4);
             address_space_write(&address_space_memory, rec + 0x34, MEMTXATTRS_UNSPECIFIED, &pct, 4);

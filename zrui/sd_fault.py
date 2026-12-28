@@ -24,6 +24,7 @@ import argparse
 import json
 import math
 import os
+import re
 from pathlib import Path
 import struct
 import sys
@@ -130,12 +131,28 @@ class SdFault:
         self.m = machine
         self.removed_ns = {}        # slot property -> guest time of the removal
 
+    def _require_cfe_standby(self):
+        # C2.00 only. See tests/live_short_rec.py and server.REC_FLAGS_ADDR.
+        # Separate HMP reads and qom-set cannot exclude a concurrent REC.
+        def word(addr):
+            reply = self.m.hmp(f"xp /1wx {addr:#x}")
+            match = re.fullmatch(r"\s*([0-9a-fA-F]+):\s*0x([0-9a-fA-F]{8})\s*", reply)
+            if not match or int(match[1], 16) != addr:
+                raise RuntimeError("cannot verify CFexpress standby")
+            return int(match[2], 16)
+
+        if (self.m.ai.recording() or word(0xa0544ea6c) or
+                word(0xa03ee2718) & 0x10 or word(0xa02830f88)):
+            raise RuntimeError("the CFexpress card can only be exchanged in standby: stop REC first")
+
     def _prop(self, value=None, prop="zr-sd-fault"):
         m = self.m
         if not m.qmp or m.state not in ("running", "paused"):
             raise RuntimeError("the emulator is not running")
         if value is None:
             return json.loads(m.qmp.cmd("qom-get", {"path": "/machine", "property": prop}))
+        if prop == "zr-cfe-media":
+            self._require_cfe_standby()  # after any reinsertion delay
         return m.qmp.cmd("qom-set", {"path": "/machine", "property": prop, "value": value})
 
     def _exchange(self, value, prop="zr-sd-fault"):
@@ -216,12 +233,11 @@ class SdFault:
             if action == "status":
                 return {"enabled": False}
             raise RuntimeError("cfe-media is off; start zrui with ZRUI_SD_CARD=1 ZRUI_SD_FAULT=1")
-        if action in ("remove", "insert") and self.m.ai.recording():
-            raise RuntimeError("the CFexpress card can only be exchanged in standby: stop REC first")
         if action == "remove":
             self._exchange("remove", "zr-cfe-media")
         elif action == "insert":
             path = self._own(body["image"]) if body.get("image") else None
+            self._require_cfe_standby()  # reject before waiting as well
             self._exchange(f"insert:{path}" if path else "insert", "zr-cfe-media")
             if path:
                 self.m.card_path = path
