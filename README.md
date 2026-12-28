@@ -6,6 +6,16 @@ Run Nikon ZR C2.00 in a desktop window on Apple silicon. Use the camera’s menu
 
 ![Nikon ZR live view in the macOS app](docs/images/live-view.png)
 
+## Features
+
+- **ZR controls** — Use the touch screen, buttons, dials and zoom rocker. Press `M` for the menu, `P` for playback or `Z` to see the LCD at actual size.
+- **Scenes and focus** — Feed a built-in test scene, image, clip or image sequence into live view. Try the simulated lens’s focus ring, phase-detection autofocus (PDAF) and face detection input.
+- **Camera presets** — Set up R3D 6K, N-RAW, H.265 or RAW + JPEG through the camera’s own menus.
+- **Recording and playback** — Record R3D NE, N-RAW or H.265 video and capture JPEG + NEF photos. Review them in-camera. The emulator supports virtual CFexpress and microSD cards.
+- **Audio and power** — Generate a microphone signal and adjust the simulated battery level.
+- **Saved settings** — Keep camera settings across restarts.
+- **Automation** — Control the emulator through the [HTTP API and control socket](docs/development.md) or the [MCP server](docs/development.md#mcp).
+
 ## What’s new
 
 - **Frame Inspector** — Press `D` to open Developer tools, enable the inspector and step through changed LCD frames. Use it to catch a menu or warning that disappears too quickly to read.
@@ -13,13 +23,9 @@ Run Nikon ZR C2.00 in a desktop window on Apple silicon. Use the camera’s menu
 - **Playback and sound** — Updated RAW previews, H.265 playback and AAC proxy audio. The audio model also supports floating-point PCM.
 - **Experimental controls** — Simulate a timecode input, Wi-Fi events, HDMI or USB connections and power changes. These are local simulations. They do not connect to nearby devices.
 
-## Try it
+## How it works
 
-Use the touch screen, buttons, dials and zoom rocker. Press `M` for the menu, `P` for playback or `Z` to see the LCD at actual size.
-
-Choose a built-in scene or supply an image, a clip or an image sequence. Adjust focus, microphone input and battery level. Presets walk the camera through its own menus for R3D NE, N-RAW, H.265 or RAW + JPEG.
-
-For automation, see the [HTTP API, control socket and MCP server](docs/development.md).
+A Python server connects the browser or native Cocoa/WebKit window to QEMU. The ZR machine model runs C2.00 and simulates the camera body, lens, sensor and audio hardware without GDB, qtest or external scripts. By default, QEMU skips idle time with `-icount sleep=off`.
 
 ## Build on macOS
 
