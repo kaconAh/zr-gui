@@ -54,6 +54,29 @@ class KeyDelivery(unittest.TestCase):
         self.assertEqual([x[1] for x in log], [True, False])
         self.assertGreaterEqual(log[1][0] - log[0][0], server.KEY_MIN_MS["movie"])
 
+    def shutter(self, m, n):
+        settle(m, n, 20)
+        return [(t, bool(b[server.KEY_OFFSETS["half"]]), bool(b[server.KEY_OFFSETS["full"]])) for t, b in m.qmp.log]
+
+    def test_full_press_closes_the_half_contact_first(self):
+        for rate in (1.0, 0.1):
+            m = machine(rate)
+            m.set_keys(["full"])
+            m.set_keys([])
+            log = self.shutter(m, 3)
+            self.assertEqual([x[1:] for x in log], [(True, False), (True, True), (False, False)])
+            self.assertGreaterEqual(log[1][0] - log[0][0], server.SHUTTER_STAGE_MS)
+
+    def test_quick_click_of_half_then_full_keeps_the_gap_in_guest_time(self):
+        m = machine(0.1)
+        m.set_keys(["half"])
+        time.sleep(0.2)
+        m.set_keys(["half", "full"])
+        m.set_keys([])
+        log = self.shutter(m, 3)
+        self.assertEqual([x[1:] for x in log], [(True, False), (True, True), (False, False)])
+        self.assertGreaterEqual(log[1][0] - log[0][0], server.SHUTTER_STAGE_MS)
+
     def test_double_press_stays_two_presses(self):
         m = machine(1.0)
         for _ in range(2):

@@ -124,7 +124,7 @@ ZS_TYPE(board, NikonZ9State,
     ZB(engine1548_irq, ZS_KEEP) ZB(engine151_irq, ZS_KEEP) ZB(engine1542_irq, ZS_KEEP)
     ZB(video_raw_decoder_irq, ZS_KEEP) ZB(engine153_irq, ZS_KEEP) ZB(engine1544_copy_irq, ZS_KEEP)
     ZB(engine152c_stream_irq, ZS_KEEP) ZB(engine150c_irq, ZS_KEEP) ZB(zr_primary_bank1_irq, ZS_KEEP)
-    ZB(zr_pdaf.irq, ZS_KEEP) ZB(event_aux0_irq, ZS_KEEP) ZB(event_aux1_irq, ZS_KEEP)
+    ZB(zr_pdaf.irq, ZS_KEEP) ZB(zr_ipu_irq, ZS_KEEP) ZB(tm_irq, ZS_KEEP) ZB(event_aux0_irq, ZS_KEEP) ZB(event_aux1_irq, ZS_KEEP)
     ZB(event_global0_irq, ZS_KEEP) ZB(event_channel_irq, ZS_KEEP) ZB(event_global1_irq, ZS_KEEP)
     ZB(engine1524_irq, ZS_KEEP) ZB(pcie_legacy_irq, ZS_KEEP) ZB(i2c_irq, ZS_KEEP)
     ZB(engine1548_console, ZS_KEEP) ZB(scanout_shm, ZS_KEEP) ZB(scanout_writer, ZS_KEEP)
@@ -150,8 +150,9 @@ ZS_TYPE(board, NikonZ9State,
     ZB(raw_pipeline_timer, ZS_TIMER) ZB(diagnostic_status_timer, ZS_TIMER) ZB(video_raw_timer, ZS_TIMER)
     ZB(primary_d980_single_timer, ZS_TIMER) ZB(engine152c_stream_timer, ZS_TIMER)
     ZB(sensor_isp_timer, ZS_TIMER) ZB(primary_empty_end_timer, ZS_TIMER) ZB(statistics_timer, ZS_TIMER)
-    ZB(event_extended_timer, ZS_TIMER) ZB(zr_pdaf.boot_timer, ZS_TIMER) ZB(zr_pdaf.stripe_timer, ZS_TIMER)
+    ZB(event_extended_timer, ZS_TIMER) ZB(zr_ipu_timer, ZS_TIMER) ZB(tm_timer, ZS_TIMER) ZB(zr_pdaf.boot_timer, ZS_TIMER) ZB(zr_pdaf.stripe_timer, ZS_TIMER)
     ZB(zr_nor_lv_section_timer, ZS_TIMER) ZB(event_timing_timer, ZS_TIMER)
+    ZB(event_stop_timer, ZS_TIMER)
     ZB(event_global0_start_timer, ZS_TIMER) ZB(event_global1_line_timer, ZS_TIMER)
     ZB(event_front_boundary_timer, ZS_TIMER) ZB(event_secondary_timing_timer, ZS_TIMER)
     ZB(external_input_deadline_timer, ZS_TIMER)
@@ -165,7 +166,7 @@ ZS_TYPE(board, NikonZ9State,
     ZB(raw_pipeline_cache, ZS_BUF) ZB(primary_d980_cache, ZS_BUF)
     ZB(zr_scene.spec, ZS_BUF) ZB(zr_scene.pending_spec, ZS_BUF) ZB(zr_face_det.spec, ZS_BUF)
     ZB(zr_pdaf.render, ZS_BUF) ZB(zr_pdaf.zone, ZS_BUF)
-    ZB(engine1524_previous_luma, ZS_BUF)
+    ZB(engine1524_previous_luma, ZS_BUF) ZB(engine1524_luma_key.pixels, ZS_KEEP)
     /* Pixel objects first, then the pointers to them. */
     ZB(raw_pixels, ZS_PIXELS) ZB(video_secondary_sensor_pixels, ZS_PIXELS)
     ZB(video_raw_pixels, ZS_PIXELS) ZB(zr_scene.fixture_backup, ZS_PIXELS)
@@ -746,6 +747,7 @@ static int zr_snap_post_load(void *opaque, int version_id)
     }
     /* Host monotonic timestamps are local to the process that saved the VM. */
     z->s->perf_epoch.valid = false;
+    z->s->engine1524_luma_key.valid = false;
     return 0;
 }
 

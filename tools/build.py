@@ -78,6 +78,16 @@ def prepare(source, he, inventory, sidecar):
     return False
 
 
+def patches_changed(inventory, sidecar):
+    """Whether the last build of this work directory used other patches."""
+    try:
+        prior = json.loads(sidecar.read_text())['sources']
+        return {k: v for k, v in prior.items() if k.endswith('.patch')} != {
+            k: v for k, v in inventory.items() if k.endswith('.patch')}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def configure_matches(build, source, options):
     if not (build/'build.ninja').is_file():
         return False
@@ -135,6 +145,19 @@ def build_qemu(a, work):
     source = work/f'qemu-{VERSION}'
     marker = source/'.wonderlantern-extracted'
     extracted = marker.is_file() and marker.read_text().strip() == SHA256
+    build = work/'build'
+    binary = build/'qemu-system-aarch64'
+    sidecar = Path(str(binary) + '.build-manifest.json')
+    inventory = sources()
+    if extracted and patches_changed(inventory, sidecar):
+        # A new patch does not apply on top of the old one. Both directories hold only
+        # what this script made; without the archive they stay until it is there again.
+        if a.offline and not archive.is_file():
+            raise FileNotFoundError(f'The QEMU patches changed. Missing QEMU archive: {archive}')
+        print('The QEMU patches changed, building from a fresh source tree', flush=True)
+        shutil.rmtree(source)
+        shutil.rmtree(build)
+        extracted = False
     if a.archive or not extracted:
         if not archive.exists():
             if a.archive or a.offline:
@@ -150,11 +173,7 @@ def build_qemu(a, work):
     if (source/'VERSION').read_text().strip() != VERSION:
         raise RuntimeError('Unexpected upstream QEMU version')
     stats['archive_s'] = round(time.monotonic() - begin, 4)
-    build = work/'build'
     build.mkdir(exist_ok=True)
-    binary = build/'qemu-system-aarch64'
-    sidecar = Path(str(binary) + '.build-manifest.json')
-    inventory = sources()
     step = time.monotonic()
     he_codec = build_he_codec(work, jobs=a.jobs, stats=stats)
     stats['he_s'] = round(time.monotonic() - step, 4)

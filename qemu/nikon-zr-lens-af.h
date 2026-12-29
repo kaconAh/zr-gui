@@ -11,6 +11,7 @@
 #define NIKON_ZR_LENS_AF_H
 
 #include "qemu/osdep.h"
+#include <math.h>
 
 #define ZR_LENS_AF_TRACE 64u            /* a power of two */
 #define ZR_LENS_AF_TRACE_NS 4000000     /* a quarter of a second in all */
@@ -26,14 +27,14 @@ typedef struct ZRLensAFState {
     unsigned trace_at;
     uint8_t focus_state;    /* motor status flags */
     uint16_t focal_mm_10;   /* focal length in 0.1mm units (e.g. 500 = 50mm) */
-    uint16_t aperture_pos;  /* current aperture position */
+    uint16_t aperture;      /* current aperture, see ZR_LENS_AV */
     uint32_t drive_cmds;    /* count of received focus drive commands */
     uint32_t stream_recs;   /* count of 42-byte PDMA ch1 records produced */
     bool stream_active;     /* true once camera starts stream via cmd 0x0016 */
     uint64_t stream_rec_ns; /* virtual time of the latest stream record (ch10 capture) */
     /* lens-focus: focus distance scale reported to the body :
-     * 0x0020 / 0x0120 reply bytes 9..10 = number of distance steps N (field d+0xd,
-     * AF obj +0x75c), bytes 11..12 = current step 0..N-1 (field d+0xf, AF obj +0x764,
+     * 0x0120 reply bytes 9..10 = number of distance steps N (field d+0xd,
+     * AF obj +0x75c), 0x0020 / 0x0120 bytes 11..12 = current step 0..N-1 (field d+0xf, AF obj +0x764,
      * 0 = infinity). C2.00 0x40fc5d04 publishes 100 - 100*step/(N-1) in event
      * 0x04190014 -> prop 0x4000040b -> GUI 0xa035cd790+0x30b (MF distance bar). */
     uint16_t focus_steps;
@@ -60,6 +61,27 @@ static struct {
     uint8_t p12[64], p20[256], p120[22];
 } zr_lens_tables;
 
+/*
+ * Best focus correction of the 0x0020 reply (reply offsets): a constant in um
+ * and its curve over the image height. Phase detection adds it to every zone.
+ * The default table carries -7169 um, which the body clamps to 4 mm, so all
+ * zones but the AF point looked far out of focus. The simulated picture is
+ * equally sharp over the whole field, so this lens has nothing to correct.
+ */
+static inline void zr_lens_af_clear_correction(uint8_t p20[256])
+{
+    static const uint8_t range[][2] = {
+        { 0x25, 2 },    /* constant */
+        { 0x39, 12 },   /* further curve terms */
+        { 0x45, 12 },   /* curve: r^2, r^4, r^6, sagittal and meridional */
+        { 0x51, 4 },    /* terms linear in the position */
+        { 0x57, 1 },    /* constant, other direction */
+    };
+    for (unsigned i = 0; i < sizeof(range) / sizeof(range[0]); i++) {
+        memset(p20 + range[i][0] - 1, 0, range[i][1]);
+    }
+}
+
 static inline bool zr_lens_af_load_tables(const char *main_path)
 {
     uint8_t name[5];
@@ -78,7 +100,37 @@ static inline bool zr_lens_af_load_tables(const char *main_path)
     }
     zr_lens_tables.p20[0xab] = 0;       /* lens A/M switch in AF */
     zr_lens_tables.p20[0xdc] = 0x1e;    /* upper nibble: AF capable */
+    zr_lens_af_clear_correction(zr_lens_tables.p20);
     return ok;
+}
+
+/* Apertures in the replies: Av in 1/192 EV plus 0x180, so 0x480 = f/4. The body
+ * takes the open one from 0x0120 bytes 1..2, the smallest from bytes 3..4 and
+ * the current one from 0x0020 bytes 9..10. The current one goes into the
+ * brightness of the scene: a wrong value makes every exposure wrong. */
+#define ZR_LENS_AV(av192) ((av192) + 0x180)
+#define ZR_LENS_AV_F4 ZR_LENS_AV(4 * 192)
+
+static inline uint16_t zr_lens_af_table_aperture(unsigned at, uint16_t fallback)
+{
+    uint16_t v = zr_lens_tables.p120[at] | zr_lens_tables.p120[at + 1] << 8;
+    return v ? v : fallback;
+}
+
+static inline uint16_t zr_lens_af_open_aperture(void)
+{
+    return zr_lens_af_table_aperture(0, ZR_LENS_AV_F4);
+}
+
+static inline uint16_t zr_lens_af_smallest_aperture(void)
+{
+    return MAX(zr_lens_af_table_aperture(2, ZR_LENS_AV(6 * 192)), zr_lens_af_open_aperture());
+}
+
+/* Light through the current aperture, 1 = f/4. */
+static inline double zr_lens_af_light(const ZRLensAFState *af)
+{
+    return af->aperture ? pow(2.0, (ZR_LENS_AV_F4 - (double)af->aperture) / 192) : 1;
 }
 
 /* Apply runtime overlays on top of a finished AF reply (reply[0] = 0x55). */
@@ -110,7 +162,7 @@ static inline void zr_lens_af_reset(ZRLensAFState *af)
     af->focus_moving = false;
     af->focus_state = 0;
     af->focal_mm_10 = 700;
-    af->aperture_pos = 0x0024;
+    af->aperture = zr_lens_af_open_aperture();
     af->drive_cmds = 0;
     af->focus_steps = 36;
 }
@@ -289,10 +341,8 @@ static inline bool zr_lens_af_build_reply(ZRLensAFState *af, uint16_t cmd,
          *   [0x1d..0x1e]: buf 0xc +0x1e -> DSID 0x400300f (AF capability != 0!)
          *   [0x63..0x100]: buf 0xd optical/AF drive tables & limits */
         memcpy(reply + 1, zr_lens_tables.p20, MIN(sizeof(zr_lens_tables.p20), total_bytes - 2));
-        /* Focus distance scale: bytes 9..10 = steps N, 11..12 = current step
-         * (same fields as 0x0120; byte 9 used to carry the raw encoder, which
-         * the body read as N and made the MF distance indicator jump). */
-        zr_lens_af_put16(reply, total_bytes - 1, 0x09, af->focus_steps);
+        /* Bytes 9..10 current aperture, 11..12 current focus distance step. */
+        zr_lens_af_put16(reply, total_bytes - 1, 0x09, af->aperture);
         zr_lens_af_put16(reply, total_bytes - 1, 0x0b, zr_lens_af_focus_step(af));
         if (af->mf_switch && total_bytes > 0xad) {
             reply[0xac] |= 0x80;
@@ -303,7 +353,7 @@ static inline bool zr_lens_af_build_reply(ZRLensAFState *af, uint16_t cmd,
     case 0x0120: {
         /* Fast Z-mount dynamic status (24 bytes total). */
         memcpy(reply + 1, zr_lens_tables.p120, MIN(sizeof(zr_lens_tables.p120), total_bytes - 2));
-        zr_lens_af_put16(reply, total_bytes - 1, 0x01, (uint16_t)af->focus_pos);
+        /* Bytes 1..2 open aperture; the focus position is in the stream. */
         zr_lens_af_put16(reply, total_bytes - 1, 0x09, af->focus_steps);
         zr_lens_af_put16(reply, total_bytes - 1, 0x0b, zr_lens_af_focus_step(af));
         return true;
@@ -351,6 +401,11 @@ static inline void zr_lens_af_on_tx(ZRLensAFState *af, uint16_t cmd,
         af->drive_cmds++;
         af->focus_target = MAX(af->focus_min, MIN(pos, af->focus_max));
         af->focus_moving = af->focus_target != af->focus_pos;
+    }
+    /* 0xNNa0 drives the aperture, bytes 1..2 = target. */
+    if ((cmd & 0x00ff) == 0x00a0 && total_bytes >= 4 && (tx[1] || tx[2])) {
+        uint16_t target = tx[1] | tx[2] << 8;
+        af->aperture = MAX(zr_lens_af_open_aperture(), MIN(target, zr_lens_af_smallest_aperture()));
     }
     /* cmd 0x00c0 (builder C2.00 0x412998b8) starts a contrast scan. Heuristic:
      * move the encoder by the s32 in bytes 13..16. This is not what a lens does:

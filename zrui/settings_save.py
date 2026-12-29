@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Publish settings only after the current guest completes its own save."""
+"""Publish settings only after the current guest completes its own save at power-off."""
 from contextlib import contextmanager
 import math
 import os
@@ -12,23 +12,44 @@ import time
 
 
 _HEADER = struct.Struct("<4sIII")
-# C2.00 section table, MAIN + 0x509e728. Standby finishes with one of
-# these two copies. Other sections and even fault dumps also grow the log.
+# C2.00 section table, MAIN + 0x509e570: the settings sections with two copies.
+# Each ends with a generation at size - 8 and ENDM at size - 4. The firmware
+# writes only sections that differ from the stored copy.
+_SECTIONS = {base: size for size, copies in (
+    (0x80000, (0x071a0000, 0x07220000)), (0x60000, (0x06400000, 0x06460000)),
+    (0x20000, (0x068e0000, 0x06cc0000, 0x06900000, 0x06ce0000, 0x06920000, 0x06d00000)),
+) for base in copies}
+# Header record of the shutdown. It ends with ENDM in a record of its own. Behind it
+# every power-off adds a marker and the time, until the firmware starts a new header.
+_HEADERS = {0x06940000: 0x80000, 0x06d20000: 0x80000}
+_MAIN = (0x071a0000, 0x07220000)
+_ALL = {**_SECTIONS, **_HEADERS}
+# Standby of other firmware versions ends with one of these two copies.
 _BANKS = (0x068e0000, 0x06cc0000)
-_SIZE = 0x20000
-_COMMIT = {_HEADER.pack(b"ZNOR", 1, base + _SIZE - 4, 4) + b"ENDM" for base in _BANKS}
+_COMMIT = {_HEADER.pack(b"ZNOR", 1, base + 0x20000 - 4, 4) + b"ENDM" for base in _BANKS}
+# Power-off of C2.00: state, mask of the steps begun, flags (byte 2: finished).
+# State 1 saves the settings. State 5 begins the last step: it stops the services,
+# which note folder, last file and free space of the card, and saves again. A camera
+# started without that second save takes the number of an existing clip and loses the
+# new one. Step bit 0 is missing when the power-off was cancelled.
+SHUTDOWN_STATE_ADDR, SHUTDOWN_STATE_SIZE = 0xa03767994, 12
+
+
+def switched_off(words: int) -> bool:
+    """Whether the three words show a finished power-off."""
+    return words & 0xffffffff == 5 and bool(words >> 32 & 1) and bool(words >> 80 & 0xff)
 
 
 def _validate(f, start: int) -> dict:
-    """Check all records for replay and the final section for this save.
+    """Check all records for replay and every section written by this save.
 
-    An ENDM in a payload, a previous save or another section cannot finish
-    the operation. Require erase, contiguous program, generation and tag.
+    A section must be erased, programmed without a gap and closed with its
+    generation and ENDM. An ENDM in a payload or in a previous save is no proof.
     """
     f.seek(0)
-    pos = written = erased = 0
-    bank = generation = None
-    committed = False
+    pos = 0
+    save: dict[int, dict] = {}      # sections begun by this save
+    kept = set()                    # complete copies of the main settings section
     while header := f.read(_HEADER.size):
         if len(header) != _HEADER.size:
             raise ValueError(f"short NOR header at {pos}")
@@ -44,33 +65,58 @@ def _validate(f, start: int) -> dict:
         following = pos + _HEADER.size + len(data)
         if pos < start < following:
             raise ValueError("the save began inside a NOR record")
-        if pos >= start:
-            if committed:
-                raise ValueError(f"unexpected record after final NOR section at {pos}")
-            if generation is not None:
-                # NOR replay ANDs successive writes. A second generation
-                # record would therefore not contain the value reported here.
-                if offset != bank + _SIZE - 4 or header + data not in _COMMIT:
-                    raise ValueError(f"invalid NOR commit after generation at {pos}")
-                committed = True
-            elif not kind and offset in _BANKS:
-                bank, written, erased = offset, 0, n
-            elif bank is not None and bank <= offset < bank + _SIZE:
-                if not kind and offset == bank + erased and not written and erased + n <= _SIZE:
-                    erased += n
-                elif kind and erased == _SIZE and offset == bank + written and written + n <= _SIZE - 8:
-                    written += n
-                elif kind and offset == bank + _SIZE - 8 and n == 4 and written:
-                    generation = int.from_bytes(data, "little")
-                    if generation > 0xfffffff0:
-                        raise ValueError(f"invalid NOR generation at {pos}")
-                else:
-                    raise ValueError(f"incomplete NOR section at {pos}")
+        base = next((b for b, size in _ALL.items() if b <= offset < b + size), None)
+        if base in _MAIN and not kind:
+            kept.discard(base)
+        elif base in _MAIN and offset == base + _ALL[base] - 4 and data == b"ENDM":
+            kept.add(base)
+        if pos >= start and base is not None:
+            _section_record(save, base, kind, offset - base, n, data, pos)
         pos = following
-    if not committed:
-        raise ValueError("missing final NOR section generation or ENDM")
-    return {"nor_generation": generation, "nor_bank": hex(bank), "nor_bytes": pos,
-            "nor_bytes_written": pos - start}
+    for base, part in save.items():
+        if not part["closed"]:
+            raise ValueError(f"NOR section {base:#x} is not complete")
+    # Settings that have not changed are not written again.
+    if not kept or pos == start:
+        raise ValueError("the NOR log has no complete settings section")
+    return {"nor_sections": {hex(b): p["generation"] for b, p in save.items() if b in _SECTIONS},
+            "nor_bytes": pos, "nor_bytes_written": pos - start}
+
+
+def _section_record(save, base, kind, at, n, data, pos):
+    size, part = _ALL[base], save.get(base)
+    if not kind:
+        if at == 0 and (part is None or part["closed"]):
+            save[base] = {"erased": n, "written": 0, "generation": None, "closed": False}
+        elif part and not part["closed"] and at == part["erased"] and not part["written"] and at + n <= size:
+            part["erased"] += n
+        else:
+            raise ValueError(f"unexpected NOR erase at {pos}")
+        return
+    if part and not part["closed"] and part["erased"] != size:
+        raise ValueError(f"NOR section {base:#x} was not erased completely at {pos}")
+    if base in _HEADERS:
+        # Records behind the ENDM can also belong to the header of an earlier save.
+        if part and not part["closed"]:
+            if at != part["written"]:
+                raise ValueError(f"incomplete NOR header at {pos}")
+            part.update(written=at + n, closed=data == b"ENDM")
+    elif part is None or part["closed"]:
+        raise ValueError(f"NOR section {base:#x} written without an erase at {pos}")
+    elif part["generation"] is not None:
+        # NOR replay ANDs successive writes. A second generation record would
+        # therefore not contain the value reported here.
+        if at != size - 4 or data != b"ENDM":
+            raise ValueError(f"invalid NOR commit after generation at {pos}")
+        part["closed"] = True
+    elif at == size - 8 and n == 4 and part["written"]:
+        part["generation"] = int.from_bytes(data, "little")
+        if part["generation"] > 0xfffffff0:
+            raise ValueError(f"invalid NOR generation at {pos}")
+    elif at == part["written"] and at + n <= size - 8:
+        part["written"] += n
+    else:
+        raise ValueError(f"incomplete NOR section at {pos}")
 
 
 def _stamp(st):
@@ -143,7 +189,7 @@ class SettingsSave:
     def native(self, before):
         m = self.m
         size = before[2] if before else 0
-        self.phase("waiting for the standby NOR write", format="NOR", nor_bytes_before=size)
+        self.phase("waiting for the NOR write", format="NOR", nor_bytes_before=size)
         last = size
         identity = before[:2] if before else None
         first_guest = None
@@ -164,6 +210,8 @@ class SettingsSave:
                 self.status.update(guest_elapsed_s=None, clock_age_s=None)
             # Clear before looking: a commit racing the read wakes the next wait.
             m._nor_changed.clear()
+            # Read the state before the log: nothing is written after the power-off has finished.
+            off = m.c200 and switched_off(m.ai._read(SHUTDOWN_STATE_ADDR, SHUTDOWN_STATE_SIZE))
             now = _stat(m.nor_log)
             length = now[2] if now else 0
             if (identity and (not now or now[:2] != identity)) or length < last:
@@ -175,32 +223,34 @@ class SettingsSave:
                 if last == size:
                     self.phase("NOR write running", nor_write_after_s=round(time.monotonic() - self.start, 3))
                 last = length
-                if length >= size + 20:
-                    with m.nor_log.open("rb") as source:
-                        source.seek(length - 20)
-                        if source.read(20) in _COMMIT:
-                            def verify():
-                                if _stamp(os.fstat(source.fileno())) != now or _stat(m.nor_log) != now:
-                                    raise RuntimeError("NOR log changed while publishing")
+            if length >= size + 20 and (off or not m.c200):
+                with m.nor_log.open("rb") as source:
+                    source.seek(length - 20)
+                    if off or source.read(20) in _COMMIT:
+                        def verify():
+                            if _stamp(os.fstat(source.fileno())) != now or _stat(m.nor_log) != now:
+                                raise RuntimeError("NOR log changed while publishing")
 
-                            def copy(f):
-                                source.seek(0)
-                                left = length
-                                while left:
-                                    self.remaining()
-                                    chunk = source.read(min(left, 1 << 20))
-                                    if not chunk:
-                                        raise RuntimeError("NOR log shrank while copying")
-                                    left -= f.write(chunk)
-                                return _validate(f, size)
+                        def copy(f):
+                            source.seek(0)
+                            left = length
+                            while left:
+                                self.remaining()
+                                chunk = source.read(min(left, 1 << 20))
+                                if not chunk:
+                                    raise RuntimeError("NOR log shrank while copying")
+                                left -= f.write(chunk)
+                            return _validate(f, size)
 
-                            self.publish(m.runs_root / "nor-saved" / (self.name + ".nor"), copy, verify)
-                            return
+                        self.publish(m.runs_root / "nor-saved" / (self.name + ".nor"), copy, verify)
+                        return
+            elif off:
+                raise RuntimeError("the camera switched off without a NOR write")
             # Old binaries emit no event. This fallback also checks for child
             # exit and keeps the idle watchdog alive during guest standby.
-            m._nor_changed.wait(min(1.0, self.remaining()))
+            m._nor_changed.wait(min(.2 if m.c200 else 1.0, self.remaining()))
 
-    def run(self, load_presets):
+    def run(self):
         m, ai = self.m, self.m.ai
         acquired = False
         try:
@@ -213,12 +263,13 @@ class SettingsSave:
                 if not m.persist_settings:
                     raise RuntimeError("NOR persistence is disabled")
                 before = _stat(m.nor_log)
-                self.phase("standby timer 1 min", format="NOR")
                 if m.c200:
-                    steps = load_presets()["standby-1m"]["steps"]
-                    self.status["recipe"] = ai.run_recipe(steps, "standby-1m").get("steps")
-                    if m.c200 and ai._read(0xa040997c0) != 6:
-                        raise RuntimeError("firmware did not arm the one-minute standby timer")
+                    # The power switch of the body. The firmware stops its devices,
+                    # finishes the card and writes the settings that have changed.
+                    self.phase("switching the camera off", format="NOR")
+                    if ai._read(SHUTDOWN_STATE_ADDR):
+                        raise RuntimeError("the camera is already switching off")
+                    m.switch_off()
                 self.native(before)
             if self.restart:
                 self.phase("restarting")

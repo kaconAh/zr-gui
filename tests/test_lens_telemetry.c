@@ -57,6 +57,38 @@ int main(void)
     zr_lens_af_build_stream_rec(&af, r);
     assert((r[7] & 3) == 2);
 
+    /* The 0x0020 reply has no best focus correction; everything else stays. */
+    uint8_t reply[258] = { 0x55 };
+    memset(zr_lens_tables.p20, 0xff, sizeof(zr_lens_tables.p20));
+    zr_lens_af_clear_correction(zr_lens_tables.p20);
+    assert(zr_lens_af_build_reply(&af, 0x0020, reply, sizeof(reply)));
+    for (unsigned i = 0x0d; i < 0xac; i++) {
+        bool zero = i == 0x25 || i == 0x26 || i == 0x57 || (i >= 0x39 && i < 0x55);
+        assert(reply[i] == (zero ? 0 : 0xff));
+    }
+
+    /* The current aperture is a possible one, follows the drive within the range
+     * of the lens, and the light follows it. It used to read f/0.5 for ever. */
+    static const uint8_t range[4] = { 0x80, 0x04, 0x00, 0x06 };         /* f/4 to f/8 */
+    memcpy(zr_lens_tables.p120, range, sizeof(range));
+    af.aperture = zr_lens_af_open_aperture();
+    static const struct { uint16_t target, aperture; double light; } iris[] = {
+        { 0, 0x480, 1 }, { 0x540, 0x540, 0.5 }, { 0x7ff, 0x600, 0.25 }, { 0x100, 0x480, 1 },
+    };
+    for (unsigned i = 0; i < 4; i++) {
+        uint8_t set[10] = { 0x55, iris[i].target & 0xff, iris[i].target >> 8 };
+        zr_lens_af_on_tx(&af, 0x00a0, set, sizeof(set));
+        assert(zr_lens_af_build_reply(&af, 0x0020, reply, sizeof(reply)));
+        assert((reply[9] | reply[10] << 8) == iris[i].aperture);
+        double light = zr_lens_af_light(&af);
+        assert(light > iris[i].light - 1e-6 && light < iris[i].light + 1e-6);
+        int32_t pos = af.focus_pos;
+        af.focus_pos = af.focus_max;                        /* not taken for the open aperture */
+        assert(zr_lens_af_build_reply(&af, 0x0120, reply, 24));
+        assert((reply[1] | reply[2] << 8) == 0x480 && (reply[9] | reply[10] << 8) == af.focus_steps);
+        af.focus_pos = pos;
+    }
+
     /* Absolute drives as C2.00 sends them, then a stop on the way. */
     static const uint8_t follow[14] = { 0x55, 0xd3, 0x00, 0x77, 0x01, 0x00, 0x00, 0x60, 0x08, 0x0a, 0x60, 0x08, 0x00, 0x86 };
     static const uint8_t once[10] = { 0x55, 0x75, 0x02, 0x00, 0x00, 0xff, 0x3f, 0x08, 0x02, 0xec };

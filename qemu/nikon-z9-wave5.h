@@ -7,6 +7,8 @@
  * flags are injected. The host reference buffers belong to this backend.
  */
 #include "qemu/thread.h"
+#include "qemu/main-loop.h"
+#include "exec/icount.h"
 #include "nikon-wave5-codec.h"
 #include "nikon-wave5-decode.h"
 #include "nikon-wave5-ring.h"
@@ -104,6 +106,7 @@ typedef struct WlWave5State {
     WlWave5Instance instance[WL_W5_INSTANCES];
     WlWave5Job *job;
     QemuMutex lock;
+    QemuCond finished;    /* a job is done; lock */
     QEMUTimer *timer;
     qemu_irq irq;
 } WlWave5State;
@@ -253,6 +256,7 @@ static void *wave5_encode_worker(void *opaque)
     unsigned bpp=i->depth>8 ? 2 : 1;
     uint8_t *planes[3]={job->input,job->input+(uint64_t)i->width*i->height*bpp,
         job->input+(uint64_t)i->width*i->height*bpp*5/4};
+    if (!job->flush) { job->input_crc=crc32(0,job->input,job->input_bytes); }
     bool valid=wl_video_picture(i->codec,job->flush ? NULL : planes,job->strides,job->pts,job->encoded,&job->coded);
     /* Tests only: this picture and all later ones fail like after a codec error. */
     const char *fail=getenv("ZR_WAVE5_FAIL_PICTURE");
@@ -269,6 +273,7 @@ static void *wave5_encode_worker(void *opaque)
     if (host_delay_ms>0) { g_usleep((gulong)host_delay_ms*1000); }
     qemu_mutex_lock(&job->owner->lock);
     job->valid=valid;job->done=true;
+    qemu_cond_signal(&job->owner->finished);
     qemu_mutex_unlock(&job->owner->lock);
     return NULL;
 }
@@ -354,14 +359,39 @@ static void wave5_discard_stalled(WlWave5State *w)
     wave5_job_free(w->job);w->job=NULL;w->board->wave5_busy=false;
 }
 
-/* The call that completes the first group of a reordered GOP period makes the
- * whole start of the period on the host, several pictures and new encoders, but
- * is one picture for the VPU. That host time must not reach the guest. */
-static bool wave5_period_start(const WlWave5Job *job)
+/*
+ * Guest time of one picture. The VPU works in parallel with the CPUs, so the
+ * command takes time that depends on the recording and never on the host: half
+ * a frame period, a functional value, not a measured one. The host encoder runs
+ * during it; when it needs longer, the guest clock waits (wave5_host_wait).
+ * A flush has no source left and only returns what was made before.
+ */
+#define WL_W5_PICTURE_MIN_NS 1000000
+#define WL_W5_PICTURE_MAX_NS 20000000
+#define WL_W5_HOST_SLICE_MS 20
+
+static int64_t wave5_picture_ns(const WlWave5Instance *i, bool flush)
 {
-    const WlWave5Instance *i=job->instance;
-    return i->gop.size && !job->flush && i->keyframe_period &&
-        job->pts%i->keyframe_period==i->gop.size-1;
+    if (flush || !i->fps_n || !i->fps_d) { return WL_W5_PICTURE_MIN_NS; }
+    uint64_t half = UINT64_C(500000000) * i->fps_d / i->fps_n;
+    return MIN(MAX(half, WL_W5_PICTURE_MIN_NS), WL_W5_PICTURE_MAX_NS);
+}
+
+/* Host time must not become guest time: an idle guest skips from timer to timer,
+ * so polling the encoder once per guest millisecond let a slow one use up the 1 s
+ * request timeouts of the firmware. It then repeated the picture, STOP found no end
+ * of stream and the next REC crashed. The timer runs in the vCPU thread, no guest
+ * instruction runs and the clock stands still until this returns. The BQL is free
+ * meanwhile: the monitor and the window go on. */
+static bool wave5_host_wait(WlWave5State *w, WlWave5Job *job)
+{
+    bql_unlock();
+    qemu_mutex_lock(&w->lock);
+    if (!job->done) { qemu_cond_timedwait(&w->finished, &w->lock, WL_W5_HOST_SLICE_MS); }
+    bool done = job->done;
+    qemu_mutex_unlock(&w->lock);
+    bql_lock();
+    return done;
 }
 
 static void wave5_tick(void *opaque)
@@ -369,24 +399,14 @@ static void wave5_tick(void *opaque)
     WlWave5State *w=opaque;WlWave5Job *job=w->job;
     if (!job) { return; }
     qemu_mutex_lock(&w->lock);bool done=job->done;qemu_mutex_unlock(&w->lock);
-    /* P13 (wave5-sync-completion): with -icount sleep=off virtual time races
-     * ahead while the host codec thread works, 1 ms per poll. A slow host
-     * encode then looks like a >1 s VPU stall to the firmware, whose 1 s
-     * request timeouts (e.g. the proxy header request at REC start) fail
-     * and leave garbage pointers. Optionally hold the vCPU (bounded, 10 s
-     * host) until the picture is done, so encode time is not guest time. */
-    /* T10: under source backpressure, a slow HEVC picture can still
-     * advance virtual time past the PCM idle threshold. Bound the wait
-     * using the existing synchronous path. Keep AVC proxies asynchronous
-     * and honor an explicit machine setting in either direction. */
-    bool sync_picture = w->board->wave5_sync_completion ||
-        (!w->board->wave5_sync_explicit && w->board->encoder_source_backpressure_model &&
-         job->picture && (job->instance->codec_mode == 1 || wave5_period_start(job)));
-    for (unsigned spin=0; !done && sync_picture && spin<20000; spin++) {
-        g_usleep(500);
-        qemu_mutex_lock(&w->lock);done=job->done;qemu_mutex_unlock(&w->lock);
+    /* wave5-sync-completion=off keeps the old polling for A/B runs. Without icount the
+     * guest clock is the host's and nothing can hold it. */
+    bool hold=icount_enabled() && (w->board->wave5_sync_completion || !w->board->wave5_sync_explicit);
+    if (!done && hold) { done=wave5_host_wait(w,job); }
+    if (!done) {
+        /* 1 ns: due again at once, the clock does not get past it. Also lets a pause or power off in. */
+        timer_mod(w->timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+(hold ? 1 : 1000000));return;
     }
-    if (!done) { timer_mod(w->timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+1000000);return; }
     WlWave5Instance *i=job->instance;
     bool resumed=job->stalled;
     if (job->valid && job->coded.end) {
@@ -526,7 +546,6 @@ static bool wave5_snapshot(WlWave5State *w,WlWave5Instance *i,WlWave5Job *job)
             wave5_unpack_row(&unpack,y,row);
         }
     }
-    job->input_crc=crc32(0,job->input,total);
     video_main_acquire(w->board,main_token);job->main_surface=main_token;
     w->source_rejection=NULL;
     return true;
@@ -1292,7 +1311,7 @@ static bool wave5_command_body(WlWave5State *w,unsigned command,bool core_start)
             }
             w->job=job;w->busy=true;w->board->wave5_busy=true;r[WL_W5_REG(0x70)]=1;
             QemuThread worker;qemu_thread_create(&worker,"wl-hevc",wave5_encode_worker,job,QEMU_THREAD_DETACHED);
-            timer_mod(w->timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+1000000);
+            timer_mod(w->timer,qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)+wave5_picture_ns(i,flush));
         }
     } else if (command==0x4000) {
         unsigned query=r[WL_W5_REG(0x104)];
@@ -1474,7 +1493,7 @@ static void set_wave5_model(Object *obj,bool value,Error **errp)
     if (s->wave5 && (s->wave5_busy || s->wave5->pending || s->wave5->instances)) { error_setg(errp,"Wave5 owns a command, instance or completion");return; }
     if (value && !s->wave5) {
         s->wave5=g_new0(WlWave5State,1);s->wave5->board=s;s->wave5->lossless=s->wave5_lossless_requested;
-        qemu_mutex_init(&s->wave5->lock);s->wave5->timer=timer_new_ns(QEMU_CLOCK_VIRTUAL,wave5_tick,s->wave5);
+        qemu_mutex_init(&s->wave5->lock);qemu_cond_init(&s->wave5->finished);s->wave5->timer=timer_new_ns(QEMU_CLOCK_VIRTUAL,wave5_tick,s->wave5);
     }
     s->wave5_model=value;
 }

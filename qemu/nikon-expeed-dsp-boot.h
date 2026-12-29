@@ -499,21 +499,78 @@ static void dsp_motion_try_reply(WlDspBootChannel *d)
     d->rx_pending = m->rx = true; m->ready = false; m->replies++;
     dsp_boot_irq_update(d);
 }
+/* The windows of one tracker job. Windows 0..4 belong to the first target and use mode
+ * +6 and the image at +8; window 5 belongs to the second one (mode +7, image at +0x10).
+ * What a target looks like is kept in the first buffer of its result entry, in our own
+ * format: only this device reads it. */
+static bool dsp_tracker_run(NikonZ9State *s, WlMotionJob *m)
+{
+    uint8_t request[WL_TRACKER_REQUEST_BYTES], result[WL_TRACKER_RESULT_BYTES];
+    g_autofree int16_t *model = g_new(int16_t, DSP_TRACK_CELLS), *map = g_new(int16_t, DSP_TRACK_CELLS);
+    if (address_space_read(&address_space_memory, m->config, MEMTXATTRS_UNSPECIFIED,
+                           request, sizeof(request)) != MEMTX_OK ||
+        address_space_read(&address_space_memory, m->result, MEMTXATTRS_UNSPECIFIED,
+                           result, sizeof(result)) != MEMTX_OK) { return false; }
+    unsigned count = ldl_le_p(request), second = request[7] != DSP_TRACK_NONE;
+    if (count > 6 || count < second) { return false; }
+    m->features = m->tracks = m->inliers = 0;
+    for (unsigned part = 0; part < 2; part++) {
+        unsigned mode = request[6 + part], windows = part ? second : count - second;
+        uint64_t image;
+        if (mode == DSP_TRACK_NONE || !windows) { continue; }
+        if (mode < DSP_TRACK_LEARN || mode > DSP_TRACK_NONE) { return false; }
+        DspTrackImage im = { NULL, m->width, m->height, m->stride };
+        g_autofree uint8_t *pixels = g_malloc(im.stride * im.height);
+        if (ldq_le_p(request + 8 + 8 * part) > UINT32_MAX ||
+            !dsp_session_ram_address(s, 1, ldq_le_p(request + 8 + 8 * part), im.stride * im.height, &image) ||
+            address_space_read(&address_space_memory, image, MEMTXATTRS_UNSPECIFIED,
+                               pixels, im.stride * im.height) != MEMTX_OK) { return false; }
+        im.pixels = pixels;
+        for (unsigned i = part ? 5 : 0; windows--; i++) {
+            const uint8_t *r = request + 0x28 + 8 * i;
+            uint8_t *entry = result + 0x38 * i;
+            uint64_t kept, response;
+            uint32_t bytes = DSP_TRACK_CELLS * sizeof(*model);
+            DspTrackWindow w = { lduw_le_p(r), lduw_le_p(r + 2), (int16_t)lduw_le_p(r + 4), (int16_t)lduw_le_p(r + 6) };
+            if (ldq_le_p(entry) > UINT32_MAX || ldq_le_p(entry + 0x20) > UINT32_MAX ||
+                !dsp_session_ram_address(s, 1, ldq_le_p(entry), bytes, &kept) ||
+                !dsp_session_ram_address(s, 1, ldq_le_p(entry + 0x20), bytes, &response) ||
+                address_space_read(&address_space_memory, kept, MEMTXATTRS_UNSPECIFIED,
+                                   model, bytes) != MEMTX_OK) { return false; }
+            if (mode == DSP_TRACK_SEARCH) {
+                DspTrackMatch at = dsp_track_search(&im, &w, model, map);
+                stw_le_p(entry + 0x28, at.x); stw_le_p(entry + 0x2a, at.y);
+                stl_le_p(entry + 0x2c, at.score);
+                m->tracks++; m->inliers += at.score > 0;
+                if (address_space_write(&address_space_memory, response, MEMTXATTRS_UNSPECIFIED,
+                                        map, bytes) != MEMTX_OK) { return false; }
+            } else {
+                bool known = dsp_track_learn(&im, &w, model,
+                                             mode == DSP_TRACK_LEARN ? 4096 : lduw_le_p(request + 4));
+                stw_le_p(entry + 0x28, w.x); stw_le_p(entry + 0x2a, w.y);
+                stw_le_p(entry + 0x34, known);
+                m->features += known;
+                if (address_space_write(&address_space_memory, kept, MEMTXATTRS_UNSPECIFIED,
+                                        model, bytes) != MEMTX_OK) { return false; }
+            }
+        }
+    }
+    stw_le_p(result + WL_TRACKER_VALID_OFFSET, 1);
+    return address_space_write(&address_space_memory, m->result, MEMTXATTRS_UNSPECIFIED,
+                               result, sizeof(result)) == MEMTX_OK;
+}
 static void dsp_motion_complete(void *opaque)
 {
     WlDspBootChannel *d = opaque; WlMotionJob *m = &d->motion;
     if (!m->scheduled || d->reset_held) { return; }
     if (m->opcode == WL_TRACKER_OPCODE) {
-        /* Explicit "no target" result; see dsp_tracker_submit(). */
-        uint8_t none[2] = {0};
         m->scheduled = false;
-        if (address_space_write(&address_space_memory, m->result + WL_TRACKER_VALID_OFFSET,
-                MEMTXATTRS_UNSPECIFIED, none, sizeof(none)) != MEMTX_OK) {
+        if (!dsp_tracker_run(d->owner, m)) {
             unknown_access(d->owner, wl_dsp_mailboxes[d->channel] + 0x108, 1, 4, true);
             return;
         }
-        m->completed++; m->bytes_written += sizeof(none);
-        m->features = m->tracks = m->inliers = 0; m->dx = m->dy = 0; m->result_crc = 0;
+        m->completed++; m->bytes_written += WL_TRACKER_RESULT_BYTES;
+        m->dx = m->dy = 0; m->result_crc = 0;
         m->ready = true;
         dsp_motion_try_reply(d);
         return;
@@ -638,13 +695,11 @@ static bool dsp_motion_submit(NikonZ9State *s, WlDspBootChannel *d,
  * REC stop, and a timed-out job is later completed on a reused stack frame.
  *
  * words[1] -> {u64 request, u64 0x58, u8 step}, words[2] -> {u64 result,
- * u64 0x158}. The request names 1..6 windows (u16 x, y, w, h from +0x28) in an
- * 8-bit image (+8 address, +0x18 w/h, +0x1c stride). The caller clears the u16
+ * u64 0x158}. The request names 1..6 windows (u16 w, h, centre x, centre y from +0x28)
+ * in 8-bit images (+8 and +0x10 address, +0x18 w/h, +0x1c stride). The caller clears the u16
  * at result+0x150 before submitting and treats only 1 as a usable response.
  *
- * The tracking network is not implemented. The job is checked and completed
- * with that flag at 0, the firmware's own "no target found"; no position,
- * score or response map is invented. */
+ * The job is worked out by nikon-dsp-tracker.h when its time is up. */
 static bool dsp_tracker_submit(NikonZ9State *s, WlDspBootChannel *d,
                                const uint32_t *words, uint32_t written)
 {
@@ -671,14 +726,16 @@ static bool dsp_tracker_submit(NikonZ9State *s, WlDspBootChannel *d,
                 request, sizeof(request)) != MEMTX_OK) { return false; }
     unsigned count = ldl_le_p(request);
     unsigned width = lduw_le_p(request + 0x18), height = lduw_le_p(request + 0x1a);
-    unsigned stride = lduw_le_p(request + 0x1c);
+    unsigned stride = lduw_le_p(request + 0x1c), first = request[6] == DSP_TRACK_NONE ? 0x10 : 8;
+    /* A job may do nothing for both targets; its image addresses are then left over. */
+    bool work = count && (request[6] != DSP_TRACK_NONE || request[7] != DSP_TRACK_NONE);
     m->reject = 35;
-    if (count > 6 || (count && (!width || !height || stride < width ||
-            ldq_le_p(request + 8) > UINT32_MAX ||
-            !dsp_session_ram_address(s, 1, ldq_le_p(request + 8), stride * height, &source)))) {
+    if (count > 6 || (work && (!width || !height || stride < width ||
+            ldq_le_p(request + first) > UINT32_MAX ||
+            !dsp_session_ram_address(s, 1, ldq_le_p(request + first), stride * height, &source)))) {
         return false;
     }
-    m->config = config; m->source = count ? source : 0; m->result = result; m->workspace = 0;
+    m->config = config; m->source = work ? source : 0; m->result = result; m->workspace = 0;
     m->width = width; m->height = height; m->stride = stride;
     m->input_bytes = 0; m->result_bytes = WL_TRACKER_RESULT_BYTES; m->input_crc = 0;
     m->opcode = words[0]; m->group = words[3]; m->reject = 0;

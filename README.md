@@ -9,7 +9,7 @@ Run Nikon ZR C2.00 in a desktop window on Apple silicon. Use the camera’s menu
 ## Features
 
 - **ZR controls** — Use the touch screen, buttons, dials and zoom rocker. Press `M` for the menu, `P` for playback or `Z` to see the LCD at actual size.
-- **Scenes and focus** — Feed a built-in test scene, image, clip or image sequence into live view. Try the simulated lens’s focus ring, phase-detection autofocus (PDAF) and face detection input.
+- **Scenes and focus** — Feed a built-in test scene, image, clip or image sequence into live view. Try the simulated lens’s focus ring, phase-detection autofocus (PDAF) and face detection with the camera’s own frames around faces and eyes.
 - **Camera presets** — Set up R3D 6K, N-RAW, H.265 or RAW + JPEG through the camera’s own menus.
 - **Recording and playback** — Record R3D NE, N-RAW or H.265 video and capture JPEG + NEF photos. Review them in-camera. The emulator supports virtual CFexpress and microSD cards.
 - **Audio and power** — Generate a microphone signal and adjust the simulated battery level.
@@ -21,7 +21,7 @@ Run Nikon ZR C2.00 in a desktop window on Apple silicon. Use the camera’s menu
 - **Frame Inspector** — Press `D` to open Developer tools, enable the inspector and step through changed LCD frames. Use it to catch a menu or warning that disappears too quickly to read.
 - **Recording diagnostics** — Check whether frames are advancing and distinguish a stalled recording from a slow live view.
 - **Playback and sound** — Updated RAW previews, H.265 playback and AAC proxy audio. The audio model also supports floating-point PCM.
-- **Experimental controls** — Simulate a timecode input, Wi-Fi events, HDMI or USB connections and power changes. These are local simulations. They do not connect to nearby devices.
+- **Experimental controls** — Developer tools, Hardware: feed a timecode signal to the microphone input, set the temperature of the camera’s sensors to test its heat warning and switch-off, simulate Wi-Fi answers, HDMI, USB and external power. The camera does not react to HDMI, USB and external power yet. Nothing connects to nearby devices.
 
 ## How it works
 
@@ -49,7 +49,7 @@ Keep your run directory (default `/tmp/zr-gui`) private. Virtual cards, snapshot
 - Image processing, codecs and autofocus are approximations. The emulator cannot predict image quality, exposure or focus accuracy on a real ZR.
 - H.265 recording can stop or crash the guest on a busy Mac. ProRes recording and wake from standby remain unsupported.
 
-See [known issues](docs/known-issues.md) for details.
+See [known issues](docs/known-issues.md) for details. Report anything else in [Issues](https://github.com/kaconAh/zr-gui/issues), without firmware or camera files.
 
 ## Credits
 

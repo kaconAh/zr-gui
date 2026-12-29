@@ -499,7 +499,7 @@
       }
       wakeFrameLoop?.();
       wakeFrameLoop = undefined;
-      if (window.zrSyncHw) window.zrSyncHw(s);
+      if (window.zrSyncHw) window.zrSyncHw(s); window.zrSyncSimulation(s);
       const bootSetup = ["waiting for boot", "running"].includes(s.preset?.state);
       const fault = s.firmware_fault || s.graphics_fault || s.encoder_fault;
       const busy = s.state === "running" && !fault && (setupBusy || bootSetup);
@@ -511,7 +511,7 @@
         let bText = "", bCls = "";
         if (s.state === "running") {
           if (s.rec_fault === "rec_start_stuck_state5") { bText = "REC stuck (state 5)"; bCls = "bad"; }
-          else if (s.rec_fault === "shoot_transition_stuck") { bText = "LV stuck (SHOOT=6)"; bCls = "bad"; }
+          else if (s.rec_fault === "shoot_transition_stuck") { bText = "Live view stuck"; bCls = "bad"; }
           else if (s.preview_health === "frozen") { bText = "Preview frozen"; bCls = "bad"; }
           else if (s.rec_phase === "fault" || s.rec_fault) { bText = `REC fault: ${s.rec_fault || "error"}`; bCls = "bad"; }
           else if (s.preview_health === "degraded") { bText = "Preview degraded"; bCls = "warn"; }
@@ -726,6 +726,47 @@
       try { await postJSON("/api/scene", { scene: field.value }); }
       catch (e) { toast(e.message, true); }
       finally { field.disabled = false; }
+    };
+  }
+  // ---- Simulated connections (developer tools, Hardware) ----
+  const simControls = {
+    simTimecode: ["timecode", (v) => ["/api/timecode", { fps: v }]],
+    simWifi: ["wifi", (v) => ["/api/wifi", { preset: v }]],
+    simHdmi: ["hdmi", (v) => ["/api/hdmi", { enabled: true, attached: v === "on" }]],
+    simUsb: ["usb", (v) => ["/api/usb", v === "none" ? { enabled: true, attached: false } : { enabled: true, attached: true, mode: v }]],
+    simPower: ["external_power", (v) => ["/api/power", { enabled: true, external_pd: v === "on" }]],
+    tempSensor: ["temperatures.sensor", (v) => ["/api/temperature", { sensor: +v }]],
+    tempProcessor: ["temperatures.processor", (v) => ["/api/temperature", { processor: +v }]],
+    tempCard: ["temperatures.card", (v) => ["/api/temperature", { card: +v }]],
+  };
+  const simBusy = new Set();
+  window.zrSyncSimulation = (st) => {
+    if (!st?.simulation) return;
+    const live = st.state === "running" || st.state === "paused";
+    for (const [id, [field]] of Object.entries(simControls)) {
+      const el = $(id);
+      if (!el || simBusy.has(id)) continue;
+      el.disabled = !live;
+      const value = field.split(".").reduce((o, k) => o?.[k], st.simulation);
+      const text = typeof value === "boolean" ? (value ? "on" : "off") : String(value);
+      if (document.activeElement !== el && el.value !== text) el.value = text;
+    }
+  };
+  for (const [id, [, request]] of Object.entries(simControls)) {
+    if (!$(id)) continue;
+    $(id).onchange = async (event) => {
+      const field = event.target;
+      if (field.value === "" || !field.checkValidity()) {
+        toast(field.validationMessage || "Enter a temperature", true);
+        field.blur();
+        return;
+      }
+      const [path, body] = request(field.value);
+      simBusy.add(id);
+      field.disabled = true;
+      try { await postJSON(path, { ...cameraStamp(), ...body }); }
+      catch (e) { toast(e.message, true); }
+      finally { simBusy.delete(id); field.disabled = false; field.blur(); }
     };
   }
   const showAudio = () => {

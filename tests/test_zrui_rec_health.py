@@ -276,6 +276,39 @@ class SyntheticTimeSeriesTest(unittest.TestCase):
         self.assertEqual(s_play["rec_fault"], "")
         self.assertFalse(s_play["input_ready"])
 
+    def test_live_view_off_for_menu_or_playback_is_not_a_freeze(self):
+        def at(t, sec, shoot):
+            return t.update(running=True, telemetry_valid=True, shoot=shoot, btn=0, active=0, flags=2,
+                            virtual_ns=int(sec * 1e9), raw_frames=300)
+        t = rec_health.RecHealthTracker()
+        at(t, 10, 8)
+        for sec, shoot, health in ((11, 10, "transition"), (15, 10, "transition"),
+                                   (16, 11, "non_lv"), (60, 11, "non_lv")):
+            snap = at(t, sec, shoot)
+            self.assertEqual((snap["preview_health"], snap["rec_fault"]), (health, ""))
+            self.assertFalse(snap["input_ready"])
+        # Back in live view the same still picture is a freeze.
+        at(t, 61, 8)
+        self.assertEqual(at(t, 65, 8)["rec_fault"], "preview_frozen")
+        # Live view that never finishes stopping is still reported.
+        t = rec_health.RecHealthTracker()
+        at(t, 10, 8)
+        at(t, 11, 10)
+        self.assertEqual(at(t, 22, 10)["rec_fault"], "shoot_transition_stuck")
+
+    def test_a_starting_camera_is_not_a_freeze(self):
+        def at(t, sec, shoot):
+            return t.update(running=True, telemetry_valid=True, shoot=shoot, btn=0, active=0, flags=2,
+                            virtual_ns=int(sec * 1e9), raw_frames=0)
+        t = rec_health.RecHealthTracker()
+        for sec, shoot in ((1, 0), (5, 0), (6, 2), (10, 6), (14, 6)):
+            snap = at(t, sec, shoot)
+            self.assertEqual((snap["rec"], snap["rec_fault"]), ("wait", ""))
+        # A camera that never gets to live view is reported.
+        t = rec_health.RecHealthTracker()
+        at(t, 1, 0)
+        self.assertEqual(at(t, 32, 0)["rec_fault"], "shoot_transition_stuck")
+
     def test_wave5_h265_producer_monitoring(self):
         t = rec_health.RecHealthTracker()
         t.update(running=True, telemetry_valid=True, shoot=8, btn=6, active=1, flags=18,
@@ -290,6 +323,25 @@ class SyntheticTimeSeriesTest(unittest.TestCase):
         self.assertEqual(s_stuck["rec_fault"], "preview_frozen")
         # Stopping real H.265 recording must remain allowed even when frozen!
         self.assertTrue(s_stuck["rec_stop_allowed"])
+
+    def test_saving_a_clip_without_live_picture_is_not_a_freeze(self):
+        def at(t, sec, shoot, btn, active, flags):
+            return t.update(running=True, telemetry_valid=True, shoot=shoot, btn=btn, active=active,
+                            flags=flags, virtual_ns=int(sec * 1e9), raw_frames=300)
+        t = rec_health.RecHealthTracker()
+        at(t, 10, 8, 6, 1, 18)
+        for sec in (11, 13, 15.5):
+            saving = at(t, sec, 13, 7, 2, 18)
+            self.assertEqual((saving["rec"], saving["rec_fault"]), ("stopping", ""))
+            self.assertFalse(saving["input_ready"])
+        # A picture that stays still after the save is a freeze again.
+        at(t, 16, 8, 0, 0, 2)
+        self.assertEqual(at(t, 20, 8, 0, 0, 2)["rec_fault"], "preview_frozen")
+        # A save that never ends is still reported.
+        t = rec_health.RecHealthTracker()
+        at(t, 10, 8, 6, 1, 18)
+        at(t, 11, 13, 7, 2, 18)
+        self.assertEqual(at(t, 27, 13, 7, 2, 18)["rec_fault"], "rec_stop_stuck")
 
 
 class MachineAndAIControlIntegrationTest(unittest.TestCase):
@@ -357,6 +409,26 @@ class MachineAndAIControlIntegrationTest(unittest.TestCase):
         self.assertEqual(st2["rec_fault"], "rec_start_stuck_state5")
         self.assertEqual(st2["rec"], "fault")
         self.assertTrue(st2["rec_stop_allowed"])
+
+    def test_a_camera_that_switches_itself_off(self):
+        stopped = []
+        def stop():
+            stopped.append(1)
+            self.m.state, self.m.qmp, self.m.detail = "off", None, ""
+        with patch.object(self.m, "stop", stop):
+            for state, steps, flags in ((4, 0xe, 1), (5, 0x1f, 1), (5, 6, 0x10100)):
+                # still writing, last step running, cancelled
+                self.words[server.SHUTDOWN_STATE_ADDR] = state | steps << 32 | flags << 64
+                self.m.status_dict(fresh=True)
+                self.assertIsNone(self.m._going_off)
+            self.words[server.SHUTDOWN_STATE_ADDR] = 5 | 0x1f << 32 | 0x10101 << 64
+            self.m._save_thread = Mock(is_alive=lambda: True)   # a settings save handles it itself
+            self.m.status_dict(fresh=True)
+            self.assertIsNone(self.m._going_off)
+            self.m._save_thread = None
+            self.m.status_dict(fresh=True)
+            self.m._going_off.join(5)
+        self.assertEqual((stopped, self.m.state, self.m.detail), ([1], "off", "The camera switched itself off."))
 
     def test_clean_stop_from_fault_state_via_ai_control(self):
         # Put machine in stuck state 5 fault (btn=5, active=0, flags=18).

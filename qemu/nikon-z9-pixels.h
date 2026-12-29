@@ -376,7 +376,6 @@ static void raw_pipeline_frame_tick(void *opaque)
     bool halves[3];
     if (!s->raw_pipeline_model) { return; }
     zr_scene_tick(s);
-    zr_face_detect_tick(s);
     timer_mod(s->raw_pipeline_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               nikon_tf_raw_period(&s->timing_fault, raw_tick_delay(s, true)));
     if (source_output_early(s)) { return; }

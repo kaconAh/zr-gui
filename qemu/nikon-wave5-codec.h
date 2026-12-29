@@ -249,6 +249,7 @@ static WlHevcCodec *wl_hevc_open(unsigned width, unsigned height, unsigned depth
     p->internalCsp = X265_CSP_I420; p->internalBitDepth = depth;
     p->fpsNum = fps_n; p->fpsDenom = fps_d;
     p->frameNumThreads = 1;
+    p->psyRd = 0;                /* about a tenth of the time, for no gain in PSNR */
     p->bframes = 0; p->lookaheadDepth = 0;
     p->bRepeatHeaders = 0; p->bAnnexB = 1;
     /* Native movie packets retain the advertised AUD length on every

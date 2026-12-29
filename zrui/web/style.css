@@ -299,9 +299,15 @@ dialog .hint { margin: 14px 0 0; }
 .mini:disabled { opacity: .45; cursor: default; }
 .hw { display: grid; grid-template-rows: repeat(4, 34px); grid-auto-flow: column; justify-content: start; gap: 4px 56px; padding: 12px 16px; overflow: auto; }
 .hw div { display: flex; align-items: center; gap: 10px; white-space: nowrap; }
-.hw span { width: 108px; color: var(--ink-2); }
+.hw span, .hw label { width: 108px; color: var(--ink-2); }
+.hw select, .hw input[type="number"] {
+  width: 160px; height: 28px; padding: 0 8px; border: 1px solid var(--line-2); border-radius: 7px;
+  background: #fff; color: var(--ink); font: inherit;
+}
+.hw select:disabled, .hw input[type="number"]:disabled { opacity: .45; }
 .hw b { min-width: 92px; font-weight: 600; }
 .hw p { margin: 0; align-self: center; }
+.hw .wide { grid-row: span 2; max-width: 300px; white-space: normal; }
 
 /* ---- HW-Parity & Debug tab ---- */
 .parity-alerts { display: flex; flex-direction: column; gap: 4px; margin: 6px 12px 8px; }

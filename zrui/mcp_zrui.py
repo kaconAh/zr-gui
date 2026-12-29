@@ -248,8 +248,8 @@ TOOLS = [
              "rect": {"type": "array", "items": {"type": "integer"}}, "screenshot": SHOT, "scale": SCALE}}),
     dict(name="zr_power", description="start / stop / restart the emulated camera. restart = new boot that "
          "replays only settings the firmware already wrote to NOR (menu changes since the last save are lost). "
-         "save_restart = power off like the camera (Standby timer 1 min -> firmware shutdown writes the settings "
-         "to NOR, ~3-6 min), then boot from them; e.g. preset zoom-iso + save_restart gives role 3 at boot. "
+         "save_restart = power switch off like on the camera (the firmware shuts down and writes the settings "
+         "to NOR, ~5-10 s), then boot from them; e.g. preset zoom-iso + save_restart gives role 3 at boot. "
          "Returns when the new boot is running (or the save failed).",
          inputSchema={"type": "object", "required": ["action"], "properties": {
              "action": {"type": "string", "enum": ["start", "stop", "restart", "save_restart"]},
@@ -357,13 +357,13 @@ def call(name, a):
         elif act == "save_restart":
             jpost("/api/settings/save", {"restart": True})
             t0 = time.time()
-            while True:                                  # ~3-6 min; poll, the HTTP timeout is 300 s
+            while True:                                  # usually 5-10 s; the save itself gives up after 300 s
                 sv = jget("/api/settings").get("save") or {}
                 if sv.get("ok") is True:
                     break
-                if sv.get("ok") is False or time.time() - t0 > 1500:
+                if sv.get("ok") is False or time.time() - t0 > 330:
                     raise RuntimeError(f"settings save failed: {sv}")
-                time.sleep(5)
+                time.sleep(1)
         else:
             jpost("/api/restart", {})
         res = wait_running(90) if act != "stop" else jget("/api/ai/state")

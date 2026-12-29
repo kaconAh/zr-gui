@@ -1,0 +1,30 @@
+name: Bug report
+description: Something in zr-gui does not work
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not attach firmware, memory images, cards, recordings, snapshots, QEMU logs or the files from "Export Repro" and "Download Bug Bundle". They can contain camera data. Look at [known issues](https://github.com/kaconAh/zr-gui/blob/main/docs/known-issues.md) first.
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do, what happened and what did you expect?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Commit (git log -1 --format=%h)
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      placeholder: M3 Max, macOS 27.3
+    validations:
+      required: true
+  - type: textarea
+    id: message
+    attributes:
+      label: Message shown in the window, copied as text

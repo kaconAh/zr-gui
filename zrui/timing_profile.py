@@ -108,7 +108,7 @@ def requested(plan: dict, argv: list[str], env: dict, flags: dict) -> dict:
     """What this child was really started with."""
     icount = argv[argv.index("-icount") + 1] if "-icount" in argv else None
     return {"exact_cntfrq": str(env.get("ZR_EXACT_CNTFRQ", "")).startswith("1"),
-            "wave5_sync": flags.get("wave5-sync-completion"),      # None: the model decides per codec
+            "wave5_sync": flags.get("wave5-sync-completion"),      # None: the model's default, on
             "lcd_hz": env.get("ZR_TEST_LCD_HZ") or None, "raw_hz": env.get("ZR_TEST_RAW_HZ") or None,
             "lut_strict": env.get("ZR_LUT_STRICT") == "1",
             "timing_fault": env.get("ZR_TIMING_FAULT") or "off",

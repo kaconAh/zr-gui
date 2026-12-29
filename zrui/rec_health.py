@@ -12,6 +12,8 @@ from collections import deque
 import threading
 
 SHOOT_STATE_ADDR = 0xa03f0a4d4
+# Live view states of C2.00: 6 starts it, 8 runs, 10 stops it for the menu or playback, 11 is off for them
+SHOOT_LEAVING, SHOOT_OFF = 10, 11
 REC_BTN_ADDR = 0xa02830f88
 REC_ACTIVE_ADDR = 0xa0544ea6c
 REC_FLAGS_ADDR = 0xa03ee2718
@@ -19,6 +21,7 @@ REC_FLAGS_ADDR = 0xa03ee2718
 START_STUCK_S = 10.0
 STOP_STUCK_S = 15.0
 SHOOT6_STUCK_S = 10.0
+FIRST_LIVE_VIEW_S = 30.0     # from power-on
 PREVIEW_FREEZE_S = 3.0
 PREVIEW_FREEZE_PHOTO_S = 35.0
 RATE_WINDOW_MIN_S = 5.0
@@ -144,9 +147,18 @@ class RecHealthTracker:
                           producer_name: str | None, count: int | None,
                           playback_active: bool, menu_open: bool,
                           mode_selector: str, photo_shutter_active: bool) -> tuple[str, str, float | None]:
-        if playback_active or menu_open:
+        if playback_active or menu_open or (shoot == SHOOT_OFF and rec_phase == "idle"):
             self._reset_preview_baseline(producer_name, count, vns)
             return "non_lv", "", None
+        if (shoot == SHOOT_LEAVING or not self._live_seen) and rec_phase == "idle":
+            self._reset_preview_baseline(producer_name, count, vns)
+            return "transition", "", None
+
+        # The camera stops its live picture for several seconds while it finishes a clip.
+        # A save that never ends is reported by the stop timeout, not as a frozen picture.
+        if rec_phase == "stopping":
+            self._reset_preview_baseline(producer_name, count, vns)
+            return "transition", "", None
 
         if mode_selector == "photo" and photo_shutter_active:
             self._reset_preview_baseline(producer_name, count, vns)
@@ -279,8 +291,8 @@ class RecHealthTracker:
                 rec_phase = "fault"
                 rec_fault = "rec_stop_stuck"
 
-            # Track SHOOT==6 stuck timeout (SHOOT==6 is LV transition, NOT REC_BTN==6).
-            if raw_phase == "idle" and shoot == 6 and not playback_active and not menu_open:
+            # Track a stuck live view transition (SHOOT==6 is LV transition, NOT REC_BTN==6).
+            if raw_phase == "idle" and (shoot in (6, SHOOT_LEAVING) or not self._live_seen) and not playback_active and not menu_open:
                 if self._shoot6_since_ns is None and virtual_ns is not None:
                     self._shoot6_since_ns = virtual_ns
                 shoot6_elapsed_s = (
@@ -307,7 +319,8 @@ class RecHealthTracker:
                 photo_shutter_active=photo_shutter_active,
             )
 
-            if shoot6_elapsed_s >= self.shoot6_stuck_s and preview_health in ("frozen", "transition"):
+            stuck_s = self.shoot6_stuck_s if self._live_seen else FIRST_LIVE_VIEW_S
+            if shoot6_elapsed_s >= stuck_s and preview_health in ("frozen", "transition"):
                 rec_phase = "fault"
                 preview_health = "frozen"
                 rec_fault = "shoot_transition_stuck"

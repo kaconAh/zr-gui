@@ -36,20 +36,20 @@ class Wave5SyncTest(unittest.TestCase):
                     self.assertEqual(sync, ["wave5-sync-completion=" + mode for mode in expected[override]])
 
     def test_wait_policy(self):
-        # Exercise the actual QOM setter and tick up to its timer/requeue branch.
-        # The mocked worker stays busy so every bounded wait runs to its limit.
+        # The real setter, picture time, host wait and tick up to its re-arm branch.
+        # The mocked encoder needs a number of host slices; the guest clock is counted.
         src = (ROOT / "qemu" / "nikon-z9-wave5.h").read_text()
         start = src.index("static void set_wave5_sync_completion(")
         setter = src[start:src.index("}", start) + 1]
-        start = src.index("static bool wave5_period_start(")
-        period = src[start:src.index("\n}\n", start) + 3]
+        start = src.index("#define WL_W5_PICTURE_MIN_NS")
+        wait = src[start:src.index("static void wave5_tick(void *opaque)\n{", start)]
         start = src.index("static void wave5_tick(void *opaque)\n{")
-        tick = src[start:src.index("if (!done) { timer_mod(", start)] + "}\n"
+        tick = src[start:src.index("    WlWave5Instance *i=job->instance;", start)] + "    ended = true;\n}\n"
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "sync"
             subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
                             "-Wno-unused-parameter", "-x", "c", "-", "-o", exe],
-                           input=FIXTURE + setter + "\n" + period + tick + CASES, text=True, check=True)
+                           input=FIXTURE + setter + "\n" + wait + tick + CASES, text=True, check=True)
             subprocess.run([exe], check=True)
 
     def test_failed_picture_ends_its_command(self):
@@ -135,76 +135,78 @@ FIXTURE = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
 
-typedef struct {
-    bool wave5_sync_completion, wave5_sync_explicit, encoder_source_backpressure_model;
-} NikonZ9State;
+typedef struct { bool wave5_sync_completion, wave5_sync_explicit; } NikonZ9State;
 typedef NikonZ9State Object;
 typedef struct Error Error;
 #define NIKON_Z9_LAB(obj) (obj)
-typedef struct { unsigned codec_mode, keyframe_period; struct { unsigned size; } gop; } WlWave5Instance;
-typedef struct { bool done, picture, flush; uint64_t pts; WlWave5Instance *instance; } WlWave5Job;
-typedef struct { NikonZ9State *board; WlWave5Job *job; int lock; } WlWave5State;
+typedef struct { unsigned fps_n, fps_d; } WlWave5Instance;
+typedef struct { bool done; } WlWave5Job;
+typedef struct { NikonZ9State *board; WlWave5Job *job; int lock, finished; int64_t *timer; } WlWave5State;
 
-static unsigned waits;
-static void g_usleep(unsigned us) { assert(us == 500); assert(++waits <= 20000); }
+static WlWave5Job job;
+static bool icount = true, bql = true, ended;
+static unsigned slices, slices_needed;
+static int64_t now, due;
+enum { QEMU_CLOCK_VIRTUAL };
+static bool icount_enabled(void) { return icount; }
+static void bql_lock(void) { assert(!bql); bql = true; }
+static void bql_unlock(void) { assert(bql); bql = false; }
 static void qemu_mutex_lock(int *lock) { assert(*lock == 0); *lock = 1; }
 static void qemu_mutex_unlock(int *lock) { assert(*lock == 1); *lock = 0; }
+static bool qemu_cond_timedwait(int *cond, int *lock, int ms)
+{
+    assert(!bql && *lock == 1 && ms > 0 && ms <= 50); /* the window and a pause are not blocked */
+    job.done = ++slices >= slices_needed;
+    return job.done;
+}
+static int64_t qemu_clock_get_ns(int clock) { return now; }
+static void timer_mod(int64_t *timer, int64_t at) { *timer = at; }
 """
 
 CASES = r"""
-static void check(WlWave5State *w, unsigned expected)
+/* Guest time from the first tick until the command ends. */
+static int64_t run(NikonZ9State *board, unsigned needed)
 {
-    waits = 0;
-    wave5_tick(w);
-    assert(w->lock == 0 && waits == expected);
+    WlWave5State w = { .board = board, .job = &job, .timer = &due };
+    int64_t begin = now;
+    job.done = needed == 0; slices = 0; slices_needed = needed; ended = false;
+    for (unsigned n = 0; !ended && n < 1000; n++) {
+        wave5_tick(&w);
+        assert(bql && w.lock == 0);
+        if (!ended) { assert(due > now); now = due; }
+    }
+    return now - begin;
 }
 
 int main(void)
 {
-    NikonZ9State board = { .encoder_source_backpressure_model = true };
-    WlWave5Instance instance = { .codec_mode = 1 }; /* HEVC */
-    WlWave5Job job = { .instance = &instance, .picture = true };
-    WlWave5State w = { .board = &board, .job = &job };
-
-    check(&w, 20000);
-    job.done = true;
-    check(&w, 0);
-    job.done = false;
-    job.picture = false;
-    check(&w, 0); /* header */
-    job.picture = true;
-    instance.codec_mode = 3; /* AVC proxy */
-    check(&w, 0);
-    /* Reordered proxy: only the call that makes the start of a period waits. */
-    instance.gop.size = 3; instance.keyframe_period = 24;
-    for (unsigned n = 0; n < 60; n++) {
-        job.pts = n;
-        check(&w, n == 2 || n == 26 || n == 50 ? 20000 : 0);
-    }
-    job.pts = 26; job.flush = true;
-    check(&w, 0);
-    job.flush = false;
-    set_wave5_sync_completion(&board, false, NULL);
-    check(&w, 0); /* explicit off overrides it as well */
-    board.wave5_sync_explicit = false;
-    instance.gop.size = 0;
-    check(&w, 0);
-    instance.codec_mode = 1;
-    board.encoder_source_backpressure_model = false;
-    check(&w, 0);
-
-    board.encoder_source_backpressure_model = true;
-    set_wave5_sync_completion(&board, false, NULL);
-    check(&w, 0); /* explicit off overrides automatic HEVC wait */
+    NikonZ9State board = {0};
+    assert(run(&board, 0) == 0 && ended);
+    /* A slow host, here 10 s: more slices, and still no guest time to speak of. */
+    assert(run(&board, 1) == 0 && ended && slices == 1);
+    assert(run(&board, 500) < 1000 && ended && slices == 500);
     set_wave5_sync_completion(&board, true, NULL);
-    board.encoder_source_backpressure_model = false;
-    instance.codec_mode = 3;
-    check(&w, 20000);
-    job.picture = false;
-    check(&w, 20000); /* forced on also covers non-picture requests */
+    assert(run(&board, 500) < 1000 && ended);
+    /* Off: the old polling, one guest millisecond each. It never waits on the host. */
     set_wave5_sync_completion(&board, false, NULL);
-    check(&w, 0);
+    assert(run(&board, 500) == INT64_C(1000000000) && !ended && slices == 0);
+    /* The clock of the host cannot be held. */
+    set_wave5_sync_completion(&board, true, NULL); icount = false;
+    assert(run(&board, 1) == INT64_C(1000000000) && !ended && slices == 0);
+
+    /* The time of a picture comes from the recording: below the frame period, never 0. */
+    const unsigned rates[][2] = {{24000, 1001}, {25, 1}, {30000, 1001}, {50, 1}, {60000, 1001}, {120000, 1001}};
+    for (unsigned n = 0; n < sizeof(rates) / sizeof(rates[0]); n++) {
+        WlWave5Instance i = { rates[n][0], rates[n][1] };
+        int64_t frame = INT64_C(1000000000) * i.fps_d / i.fps_n, ns = wave5_picture_ns(&i, false);
+        assert(ns >= 1000000 && ns <= frame / 2 + 1 && ns <= 20000000);
+        assert(wave5_picture_ns(&i, true) == 1000000);
+    }
+    WlWave5Instance unknown = {0};
+    assert(wave5_picture_ns(&unknown, false) == 1000000);
     return 0;
 }
 """

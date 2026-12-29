@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Speed limit against the host clock for icount with sleep=off. It only waits on
-# the host: tests/test_speed_limit.py compares guest wake times with and without.
+# the host: tests/test_speed_limit.py compares guest wake times with and without. An
+# idle machine moves the clock from the vCPU thread (icount_warp_idle).
 --- a/accel/tcg/icount-common.c
 +++ b/accel/tcg/icount-common.c
-@@ -288,8 +288,61 @@
+@@ -288,8 +288,94 @@
       * with CHECKPOINT_CLOCK_VIRTUAL_RT.
       */
      icount_warp_rt();
@@ -28,8 +29,8 @@
 +        *stall_ns = limit_stall_ns;
 +    }
 +    return speed_limit;
- }
- 
++}
++
 +int icount_ahead_ms(void)
 +{
 +    const int64_t gap = 200 * SCALE_MS, lag = 50 * SCALE_MS;
@@ -60,12 +61,45 @@
 +        limit_host = host + ahead;
 +    }
 +    return MAX(ahead, 0) / SCALE_MS;
+ }
+ 
++bool icount_warp_idle(void)
++{
++    int64_t deadline;
++
++    if (icount_sleep || replay_mode != REPLAY_MODE_NONE || qtest_enabled() ||
++        !runstate_is_running() || icount_ahead_ms()) {
++        return false;
++    }
++    /*
++     * Work the main loop has still to do comes first, as it does when that
++     * thread warps the clock: a device's bottom half or a host timer that
++     * is due must not see guest time that passed while it waited for a core.
++     */
++    if (aio_compute_timeout(qemu_get_aio_context()) == 0 ||
++        timerlistgroup_deadline_ns(&main_loop_tlg) == 0) {
++        return false;
++    }
++    deadline = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
++                                          ~QEMU_TIMER_ATTR_EXTERNAL);
++    if (deadline < 0) {
++        return false;
++    }
++    if (deadline) {
++        seqlock_write_lock(&timers_state.vm_clock_seqlock,
++                           &timers_state.vm_clock_lock);
++        qatomic_set_i64(&timers_state.qemu_icount_bias,
++                        timers_state.qemu_icount_bias + deadline);
++        seqlock_write_unlock(&timers_state.vm_clock_seqlock,
++                             &timers_state.vm_clock_lock);
++    }
++    return true;
 +}
 +
  void icount_start_warp_timer(void)
  {
      int64_t clock;
-@@ -315,6 +368,10 @@
+@@ -315,6 +401,10 @@
              return;
          }
  
@@ -86,17 +120,36 @@
  #include "exec/icount.h"
  #include "qemu/main-loop.h"
  #include "qemu/notify.h"
-@@ -108,9 +109,25 @@
+@@ -105,12 +106,51 @@
+     }
+ }
+ 
++#define RR_IDLE_WARP_NS (2 * SCALE_MS)
++
  static void rr_wait_io_event(void)
  {
      CPUState *cpu;
 +    int ahead = icount_enabled() ? icount_ahead_ms() : 0;
++    int64_t idle_since = get_clock();
  
 +    if (ahead && runstate_is_running()) {
 +        qemu_cond_timedwait_bql(first_cpu->halt_cond, ahead);
 +    }
      while (all_cpu_threads_idle()) {
          rr_stop_kick_timer();
++        if (icount_enabled() && icount_warp_idle()) {
++            /*
++             * No round trip through the main loop, two thread switches and
++             * a fight for the BQL, for every wait of the guest. That thread
++             * still gets the BQL when the guest stays idle for long.
++             */
++            icount_handle_deadline();
++            if (get_clock() - idle_since > RR_IDLE_WARP_NS) {
++                qemu_cond_timedwait_bql(first_cpu->halt_cond, 1);
++                idle_since = get_clock();
++            }
++            continue;
++        }
 +        if (icount_enabled() && icount_get_speed_limit(NULL, NULL) && runstate_is_running()) {
 +            /*
 +             * The main loop leaves an idle clock alone while it is ahead, so
@@ -109,12 +162,34 @@
 +            qemu_cond_timedwait_bql(first_cpu->halt_cond, ahead ? ahead : 10);
 +            continue;
 +        }
++        if (icount_enabled()) {
++            /*
++             * When all cpus are sleeping (e.g in WFI), to avoid a deadlock
++             * in the main_loop, wake it up in order to start the warp timer.
++             */
++            qemu_notify_event();
++        }
          qemu_cond_wait_bql(first_cpu->halt_cond);
      }
  
+@@ -224,14 +264,6 @@
+             qatomic_set(&cpu->exit_request, false);
+         }
+ 
+-        if (icount_enabled() && all_cpu_threads_idle()) {
+-            /*
+-             * When all cpus are sleeping (e.g in WFI), to avoid a deadlock
+-             * in the main_loop, wake it up in order to start the warp timer.
+-             */
+-            qemu_notify_event();
+-        }
+-
+         rr_wait_io_event();
+         rr_deal_with_unplugged_cpus();
+ 
 --- a/include/exec/icount.h
 +++ b/include/exec/icount.h
-@@ -73,4 +73,14 @@
+@@ -73,4 +73,21 @@
  void icount_account_warp_timer(void);
  void icount_notify_exit(void);
  
@@ -127,5 +202,12 @@
 +unsigned icount_get_speed_limit(int64_t *lost_ns, int64_t *stall_ns);
 +/* Milliseconds that the virtual clock is ahead of the limit, else 0. BQL. */
 +int icount_ahead_ms(void);
++
++/*
++ * All vCPUs are idle and the clock need not wait (sleep=off): move it to the
++ * next timer from the vCPU thread. False: the main loop has to do it, or it
++ * has work to do first. The caller runs the timers. BQL.
++ */
++bool icount_warp_idle(void);
 +
  #endif /* EXEC_ICOUNT_H */

@@ -41,7 +41,18 @@ import timing_profile
 
 # Shortest time of one key state in guest ms (measured: MENU from 50 ms, REC missed at 122 ms
 # while recording) and the longest wait for it in host seconds.
-KEY_MIN_MS = {"": 80, "movie": 200}
+# A click on the shutter lasts until the camera has focused; let go earlier, it takes no picture.
+KEY_MIN_MS = {"": 80, "movie": 200, "full": 700}
+# The two contacts of the shutter button close one after the other. The firmware
+# takes no picture when it sees both of them for the first time in one report.
+SHUTTER_STAGE_MS = 250
+# Sensors of the camera in the order of the board property zr-temperature, degrees Celsius
+TEMPERATURES = {"processor": 45.0, "wifi": 40.0, "card": 35.0, "sensor": 35.0}
+TEMPERATURE_RANGE = (-20.0, 120.0)
+# Body fields of POST /api/power that change the simulated supply. Without any of
+# them the request is the power button.
+POWER_FIELDS = frozenset(("enabled", "pct", "external_pd", "thermal_step", "cutout",
+                          "interlock_ram_write", "enforce_clean_stop"))
 KEY_WAIT_MAX_S = 30.0
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # -I drops the script dir
@@ -54,7 +65,7 @@ import ltc_sim  # noqa: E402
 from p2_peripherals import P2PeripheralController  # noqa: E402
 import snapshot  # noqa: E402
 from log_writer import LogWriter  # noqa: E402
-from settings_save import SettingsSave  # noqa: E402
+from settings_save import SHUTDOWN_STATE_ADDR, SHUTDOWN_STATE_SIZE, SettingsSave, switched_off  # noqa: E402
 from scanout_shm import FrameHistory, ScanoutShm  # noqa: E402
 from qmp_transport import QMPClient, Observation, parse_xp  # noqa: E402
 from decoder_log import DecoderLog  # noqa: E402
@@ -472,6 +483,7 @@ class LogBuffer:
 class ZRNativeMachine:
     """Manages the free-running native Nikon ZR QEMU child process."""
     mcu_noise_inject = False
+    power_switch = True
 
     def __init__(self, binary: str, runs_root: Path, *, english: bool = True,
                  lens_attached: bool = True, card_path: Path | None = None,
@@ -488,6 +500,7 @@ class ZRNativeMachine:
         self.ai = AIControl(self)
         self.sd_fault = sd_fault.SdFault(self)
         self.wifi_sim = wifi_sim.WifiSim(self)
+        self._links = ("", {})   # run id and the simulated connections made in that run
         self.ltc_sim = ltc_sim.LtcSim(self)
         self.preset_status: dict = {}
         self.card_state: dict = {}
@@ -517,12 +530,15 @@ class ZRNativeMachine:
         self._closing = False
         self.save_status: dict = {}
         self._save_thread: threading.Thread | None = None
+        self._going_off: threading.Thread | None = None
         self.english = english
         self.lens_attached = lens_attached
         self._lens_lock = threading.Lock()
         # Emulated battery charge (%) and synthetic microphone signal (board zr-battery / zr-audio-sim)
         self._battery_suffix = ""
         self.battery_pct: int = int(os.environ.get("ZRUI_BATTERY", "87"))
+        # What the camera's own temperature sensors measure (board zr-temperature)
+        self.temperatures: dict[str, float] = dict(TEMPERATURES)
         self.p2_periph = P2PeripheralController()
         self.p2_periph.hdmi_enabled = os.environ.get("ZRUI_HDMI_MODEL", "0") not in ("", "0")
         self.p2_periph.usb_enabled = os.environ.get("ZRUI_USB_MODEL", "0") not in ("", "0")
@@ -752,8 +768,8 @@ class ZRNativeMachine:
         # (no MOVCS_E crash in the next REC, MP4 = R3D). ZRUI_EVENT_PERIOD_FROM_ENCODER=0: off.
         if os.environ.get("ZRUI_EVENT_PERIOD_FROM_ENCODER", "1") != "0":
             extra += ",event-period-from-encoder=on"
-        # Default firmware timing uses the model's HEVC-only wait with
-        # backpressure. Keep explicit on/off usable for A/B diagnostics.
+        # By default the model holds the guest clock while a picture is encoded.
+        # Keep explicit on/off usable for A/B diagnostics.
         sync = timing_profile.resolve(os.environ)["wave5_sync"]
         if sync:
             extra += f",wave5-sync-completion={sync}"
@@ -764,6 +780,7 @@ class ZRNativeMachine:
         extra += f",zr-audio-sim={self.audio_sim.replace(':', '/')}"
         extra += ",zr-audio-meter=on"   # simulator peak -> serial5 RX registers -> LV/OSD audio meter
         extra += f",zr-battery={self.battery_pct}{self._battery_suffix}"
+        extra += f",zr-temperature={self._temperature_value()}"
         extra += self.p2_periph.machine_extra_flags()
         if self.still_scene:
             extra += ",zr-still-scene=on"
@@ -937,6 +954,7 @@ class ZRNativeMachine:
             self._touch_down, self._touch_mark = False, None
             self.identity = {}
             self.timing, self._identity_report = {}, None
+            self.power_switch = True
             self.selector57 = 1 if self.boot_mode == "video" and self.direct_video else 0
             with self._telemetry_lock:
                 self.mcu_state, self.scanout_state, self.lens_state = {}, {}, {}
@@ -1564,9 +1582,9 @@ class ZRNativeMachine:
         return found
 
     # ---- settings across power off ---------------------------------------
-    def save_settings(self, *, restart: bool = True, name: str = "", timeout: float = 900.0,
+    def save_settings(self, *, restart: bool = True, name: str = "", timeout: float = 300.0,
                       wait: bool = False, expected: dict | None = None) -> dict:
-        """Save the settings written by the camera during standby."""
+        """Save the settings that the camera writes when it is switched off."""
         with self.lock:
             if expected is not None:
                 self.check_generation(expected)
@@ -1578,7 +1596,7 @@ class ZRNativeMachine:
             if expected is not None:
                 self.check_generation(expected)  # The job has now captured its own media generation.
             self.save_status = job.status
-            self._save_thread = worker = threading.Thread(target=job.run, args=(load_presets,), daemon=True)
+            self._save_thread = worker = threading.Thread(target=job.run, daemon=True)
             worker.start()
         if wait:
             worker.join(max(0, job.end - time.monotonic()))
@@ -1977,6 +1995,22 @@ class ZRNativeMachine:
         self.rec_words = snap["rec_words"]
         self.preview_fps = snap["preview_fps"]
 
+    def _camera_went_off(self, qmp) -> None:
+        """The firmware has switched the camera off by itself: heat, or a power-off delay.
+        Nothing runs any more; a real camera has no power now. A settings save waits for the
+        same state and ends the run on its own."""
+        saver, going = self._save_thread, self._going_off
+        if (saver and saver.is_alive()) or (going and going.is_alive()):
+            return
+
+        def run() -> None:
+            with self._transition_lock:
+                if self.qmp is qmp:
+                    self.stop()
+                    self.detail = "The camera switched itself off."
+        self._going_off = threading.Thread(target=run, daemon=True)
+        self._going_off.start()
+
     def _refresh_telemetry(self, qmp) -> dict:
         props = {"mcu_state": "zr-mcu-state", "scanout_state": "engine1548-scanout-state",
                  "lens_state": "zr-lens-state", "touch_state": "zr-touch-state",
@@ -1993,6 +2027,8 @@ class ZRNativeMachine:
             (REC_ACTIVE_ADDR, 4),
             (REC_FLAGS_ADDR, 4),
         ]
+        if self.c200:
+            ranges.append((SHUTDOWN_STATE_ADDR, SHUTDOWN_STATE_SIZE))
         obs, meta = self._observe(qmp, list(props.values()), ranges)
         if meta["valid"]:
             for name in props.values():
@@ -2057,6 +2093,8 @@ class ZRNativeMachine:
                 )
                 self._live_seen = tracker.live_seen
                 self._apply_rec_health(snap)
+                if self.c200 and switched_off(obs.word(SHUTDOWN_STATE_ADDR, SHUTDOWN_STATE_SIZE)):
+                    self._camera_went_off(qmp)
             else:
                 # Keep the last known card debt for shutdown diagnostics.
                 # Neither the UI nor automation may use a partial REC sample.
@@ -2148,7 +2186,7 @@ class ZRNativeMachine:
                 raise RuntimeError("QEMU not running")
             body = bytearray(124)
             body[0] = 1
-            body[4] = 1
+            body[4] = self.power_switch
             body[0x57] = self.selector57
             body[0x12] = self.zoom_lever & 0xFF
             if self.mcu_noise_inject:
@@ -2334,17 +2372,65 @@ class ZRNativeMachine:
         self.battery_pct = pct
         return {"battery_pct": self.battery_pct}
 
+    def _link(self, qmp, **values) -> None:
+        """Remember a simulated connection. A new run starts with nothing connected."""
+        if qmp is not None:
+            run, links = self._links
+            self._links = (self.run_id, {**(links if run == self.run_id else {}), **values})
+
+    def simulation_state(self) -> dict:
+        run, links = self._links
+        wifi = os.environ.get("ZRUI_WIFI_SIM", "off")
+        timecode = os.environ.get("ZRUI_LTC_SIM", "off")
+        return {"hdmi": False, "usb": "none", "external_power": False,
+                **(links if run == self.run_id else {}),
+                "temperatures": dict(self.temperatures),
+                "wifi": wifi.split("/")[0].removeprefix("preset=") if wifi_sim.enabled() else "off",
+                "timecode": timecode.split(";")[0].removeprefix("fps=") if ltc_sim.enabled() else "off"}
+
     def set_hdmi(self, params: dict) -> dict:
         qmp = self.qmp if self.state in ("running", "paused") else None
-        return self.p2_periph.hdmi_command(
+        out = self.p2_periph.hdmi_command(
             qmp, params, rec_active=(self.rec_state in ("recording", "starting")))
+        if "attached" in params:
+            self._link(qmp, hdmi=bool(params["attached"]))
+        return out
 
     def set_usb(self, params: dict) -> dict:
         qmp = self.qmp if self.state in ("running", "paused") else None
-        return self.p2_periph.usb_command(
+        out = self.p2_periph.usb_command(
             qmp, params, rec_active=(self.rec_state in ("recording", "starting")))
+        if "attached" in params:
+            self._link(qmp, usb=str(params.get("mode", "data")).lower() if params["attached"] else "none")
+        return out
+
+    def _temperature_value(self) -> str:
+        return ":".join(f"{self.temperatures[name]:.4f}" for name in TEMPERATURES)
+
+    def set_temperature(self, params: dict) -> dict:
+        """Give the camera's sensors other temperatures; the firmware decides what follows."""
+        wanted = {name: params[name] for name in TEMPERATURES if name in params}
+        if not wanted:
+            raise ValueError("Expected processor, wifi, card or sensor")
+        low, high = TEMPERATURE_RANGE
+        for name, value in wanted.items():
+            if type(value) not in (int, float) or not low <= value <= high:
+                raise ValueError(f"{name} must be {low:.0f} to {high:.0f} degrees Celsius")
+        with self.lock:
+            old = dict(self.temperatures)
+            self.temperatures.update({name: float(value) for name, value in wanted.items()})
+            if self.qmp is not None and self.state in ("running", "paused"):
+                try:
+                    self.qmp.cmd("qom-set", {"path": "/machine", "property": "zr-temperature",
+                                             "value": self._temperature_value()})
+                except Exception:
+                    self.temperatures = old
+                    raise
+            return dict(self.temperatures)
 
     def set_power(self, params: dict) -> dict:
+        if "thermal_step" in params:
+            raise ValueError("thermal_step is gone: give the sensors a temperature with /api/temperature")
         qmp = self.qmp if self.state in ("running", "paused") else None
         unw = int(self.card_state.get("unwritten", 0))
         def _stop_rec() -> None:
@@ -2364,7 +2450,28 @@ class ZRNativeMachine:
             if qmp is not None:
                 qmp.cmd("qom-set", {"path": "/machine", "property": "zr-battery",
                                     "value": f"{self.battery_pct}{self._battery_suffix}"})
+        if "external_pd" in params:
+            self._link(qmp, external_power=bool(params["external_pd"]))
         return st
+
+    def set_wifi(self, params: dict) -> dict:
+        """Simulated Wi-Fi answers; kept for the next start when the camera is off."""
+        preset = str(params.get("preset", "off"))
+        config = wifi_sim.build_config(preset, str(params.get("band", "both")))
+        if self.qmp and self.state in ("running", "paused"):
+            self.wifi_sim._qom("zr-wifi-sim", config)
+        os.environ["ZRUI_WIFI_SIM"] = config
+        return {"preset": preset}
+
+    def set_timecode(self, params: dict) -> dict:
+        """Timecode signal (LTC) on the microphone input."""
+        fps = str(params.get("fps", "off"))
+        extra = {k: params[k] for k in ("tc", "drift_ppm", "level_db", "channel", "mute") if k in params}
+        config = ltc_sim.build_config(fps, **extra)
+        if self.qmp and self.state in ("running", "paused"):
+            self.ltc_sim._qom("zr-ltc-sim", config)
+        os.environ["ZRUI_LTC_SIM"] = config
+        return {"fps": fps}
 
     AUDIO_TYPES = ("off", "tone", "noise", "pink", "sweep", "clip", "mix", "speech", "impulse", "ltc")
     # quiet-room level for the still scene: 2 steady meter segments
@@ -2434,7 +2541,8 @@ class ZRNativeMachine:
         return st
 
     def set_faces(self, spec: str) -> dict:
-        """Configure synthetic NN face detector injection (off|scene|top|mid|bottom|x,y,w,h;...)."""
+        """Faces the simulated detector finds: off, scene (those the test scene draws), top, mid,
+        bottom or x,y,w,h;... (centre and size in 1/1000 of the scene). The camera draws the frames."""
         faces = (spec or "off").strip()
         qmp = self.qmp
         if qmp and self.state in ("running", "paused"):
@@ -2697,6 +2805,20 @@ class ZRNativeMachine:
             self._queue_keys(set(keys))
             return sorted(self.held_keys)
 
+    def switch_off(self) -> None:
+        """Power switch of the body to OFF, with all keys released.
+
+        The firmware then shuts down by itself and QEMU keeps running. Only a
+        restart brings the camera back.
+        """
+        self._reset_keys()
+        self.power_switch = False
+        try:
+            self._send_key_body()
+        except Exception as exc:
+            self.power_switch = not getattr(exc, "submitted", False)
+            raise
+
     def _reset_keys(self) -> None:
         with self._key_cv:
             if getattr(self, "_lever_timer", None):
@@ -2774,6 +2896,12 @@ class ZRNativeMachine:
                 target, deadline = self._key_queue.popleft()
                 proc, qmp = self.proc, self.qmp
                 sent, since = self._key_sent, dict(self._key_changed)
+                if "full" in target:
+                    target = target | {"half"}
+                    if "half" not in sent:
+                        # First contact now, the full press again as the next item.
+                        self._key_queue.appendleft((target, deadline))
+                        target = target - {"full"}
                 changed = target ^ sent
                 if not changed:
                     self._key_cv.notify_all()
@@ -2789,6 +2917,8 @@ class ZRNativeMachine:
                     for k in changed:
                         if k in since:
                             self._wait_guest(since[k], KEY_MIN_MS.get(k, KEY_MIN_MS[""]), proc, end)
+                    if "full" in target - sent and "half" in since:
+                        self._wait_guest(since["half"], SHUTTER_STAGE_MS, proc, end)
                     if self.proc is not proc or self._key_sent is not sent:
                         continue
                     self._send_key_body(qmp=qmp, target=target)
@@ -3032,6 +3162,7 @@ class ZRNativeMachine:
             "audio_sim": self.audio_sim,
             "still_scene": self.still_scene,
             "scene": self.scene,
+            "simulation": self.simulation_state(),
             "card": {
                 "inserted": self.card_inserted,
                 "path": str(self.card_path),
@@ -4027,6 +4158,8 @@ def make_handler(machine: ZRNativeMachine):
                     with ai.operation(timeout=budget, strict=body.get("strict")):
                         machine.check_generation(body)
                         return self._ai_operation(p, body)
+                if p == "/api/power" and POWER_FIELDS & body.keys():
+                    return self._send_json({"ok": True, "power": machine.set_power(body)})
                 if p == "/api/power":
                     if guarded and machine.state == "starting":
                         # _await_card may be holding the transition lock.
@@ -4048,7 +4181,7 @@ def make_handler(machine: ZRNativeMachine):
                         # save the settings like a real power off, then boot from them
                         return self._send_json(machine.save_settings(
                             restart=True, name=str(body.get("name", "")), expected=body,
-                            timeout=float(body.get("timeout", 900)), wait=bool(body.get("wait", False))))
+                            timeout=float(body.get("timeout", 300)), wait=bool(body.get("wait", False))))
                     recovery = body.get("recovery_lens") is True
                     if recovery and (machine.firmware_fault != "DSPS1" or body.get("run_id") != machine.run_id):
                         raise ValueError("DSPS1 recovery requires the current failed run")
@@ -4062,7 +4195,7 @@ def make_handler(machine: ZRNativeMachine):
                 if p == "/api/settings/save":
                     return self._send_json(machine.save_settings(
                         restart=bool(body.get("restart", True)), name=str(body.get("name", "")), expected=body,
-                        timeout=float(body.get("timeout", 900)), wait=bool(body.get("wait", False))))
+                        timeout=float(body.get("timeout", 300)), wait=bool(body.get("wait", False))))
                 if p == "/api/pause":
                     st = machine.toggle_pause()
                     return self._send_json({"state": st})
@@ -4072,8 +4205,12 @@ def make_handler(machine: ZRNativeMachine):
                     return self._send_json({"ok": True, "hdmi": machine.set_hdmi(body)})
                 if p == "/api/usb":
                     return self._send_json({"ok": True, "usb": machine.set_usb(body)})
-                if p == "/api/power":
-                    return self._send_json({"ok": True, "power": machine.set_power(body)})
+                if p == "/api/wifi":
+                    return self._send_json({"ok": True, "wifi": machine.set_wifi(body)})
+                if p == "/api/temperature":
+                    return self._send_json({"ok": True, "temperatures": machine.set_temperature(body)})
+                if p == "/api/timecode":
+                    return self._send_json({"ok": True, "timecode": machine.set_timecode(body)})
                 if p == "/api/still":
                     return self._send_json({"ok": True, **machine.set_still_scene(
                         bool(body.get("on", True)), body.get("audio"))})

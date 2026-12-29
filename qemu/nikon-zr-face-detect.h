@@ -1,22 +1,22 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
-/* Functional NN face/eye detector output injector for Nikon ZR C2.00 lab.
+/* Faces for the subject detector of the Nikon ZR (C2.00).
  *
- * Opt-in via QOM property "zr-faces" (default "off", zero impact on default
- * regression). Reads face coordinates either from explicit "zr-faces" spec
- * ("top" | "mid" | "bottom" | "scene" | "x,y,w,h;..." in 0..1000 normalized
- * coords) or directly from s->zr_scene.faces[] when "zr-faces=scene".
- *
- * Writes the C2.00 FECALC OUT structure (0xE1C bytes, 384x216 detection space,
- * face record layout) into FECALC output (0xA042C8048), double
- * buffers (0xA04205448 / 0xA04206264), and active [inst+0xA58]+0x1F20.
- */
+ * Property "zr-faces" (default "off"): "scene" follows the faces the test scene
+ * draws, "top" | "mid" | "bottom" | "x,y,w,h;..." place them by hand (centre and
+ * size, 0..1000 of the scene). The IPU model below hands them to the camera as
+ * the answer of its people and eye detectors; tracking, AF and the frames on the
+ * LCD are the work of the camera. */
 #ifndef ZR_FACE_DETECT_TYPES
 #define ZR_FACE_DETECT_TYPES
 
-#define ZR_FACE_DET_W 384U
-#define ZR_FACE_DET_H 216U
-#define ZR_FACE_OUT_SIZE 0xE1CU
-#define ZR_FACE_OUT_MAX 5U
+#include "nikon-zr-ipu.h"
+
+#define ZR_IPU_INTID 306
+#define ZR_IPU_BOOT_NS 2000000
+#define ZR_IPU_JOB_NS 2000000       /* the time of the real unit is not known */
+
+#define ZR_FACE_LANE 10             /* detector pictures, see zr_lane_pictures() */
+#define ZR_FACE_SLOTS 64
 
 typedef struct ZrFaceDetectState {
     char *spec;
@@ -24,14 +24,11 @@ typedef struct ZrFaceDetectState {
     bool follow_scene;
     unsigned count;
     ZrSceneFace faces[ZR_SCENE_MAX_FACES];
-    uint32_t frame_counter;
-    uint64_t injections;
-    uint64_t a58_injections;
-    uint64_t active_pa;
-    uint64_t scene_epoch;
-    unsigned outputs;
-    bool pending;
-    uint8_t output[ZR_FACE_OUT_SIZE];
+    uint32_t crop[ZR_FACE_SLOTS][2]; /* position and scale of the picture in each slot of lane 10 */
+    uint32_t crop_next[2], slot;
+    uint64_t jobs, detections, eyes;
+    unsigned seen;                  /* faces inside the last detector picture */
+    bool pending;                   /* no detector run since the last change */
 } ZrFaceDetectState;
 
 #endif /* ZR_FACE_DETECT_TYPES */
@@ -40,17 +37,7 @@ typedef struct ZrFaceDetectState {
 #ifndef ZR_FACE_DETECT_IMPL_DONE
 #define ZR_FACE_DETECT_IMPL_DONE
 
-static void zr_face_write_part(uint8_t *buf, unsigned off,
-                               int16_t cx, int16_t cy, int16_t w, int16_t h,
-                               uint32_t score)
-{
-    stl_le_p(buf + off + 0x00, 1); /* state = valid */
-    stw_le_p(buf + off + 0x04, (uint16_t)cx);
-    stw_le_p(buf + off + 0x06, (uint16_t)cy);
-    stw_le_p(buf + off + 0x08, (uint16_t)w);
-    stw_le_p(buf + off + 0x0a, (uint16_t)h);
-    stl_le_p(buf + off + 0x0c, score);
-}
+static bool zr_lane_slot(NikonZ9State *s, unsigned lane, uint64_t *base, uint32_t *step, unsigned *slots);
 
 static bool zr_face_va_to_pa(NikonZ9State *s, uint64_t va, uint64_t len, uint64_t *pa)
 {
@@ -64,115 +51,159 @@ static bool zr_face_va_to_pa(NikonZ9State *s, uint64_t va, uint64_t len, uint64_
     return true;
 }
 
-static const uint64_t zr_face_targets[] = {
-    UINT64_C(0xa042c8048),
-    UINT64_C(0xa04205448),
-    UINT64_C(0xa04206264),
-};
-
-/* A valid slot is optional. Do not retain ownership across slot changes. */
-static uint64_t zr_face_active_pa(NikonZ9State *s)
-{
-    uint64_t slot = UINT64_C(0xa04203430) + 15 * 8;
-    uint64_t inst_va, inst_pa, header_va, header_pa;
-    if (!dma_ram_range(s, slot, 8)) {
-        return 0;
-    }
-    cpu_physical_memory_read(slot, &inst_va, 8);
-    if (!zr_face_va_to_pa(s, le64_to_cpu(inst_va), 0xa60, &inst_pa)) {
-        return 0;
-    }
-    cpu_physical_memory_read(inst_pa + 0xa58, &header_va, 8);
-    if (!zr_face_va_to_pa(s, le64_to_cpu(header_va), 0x1f20 + ZR_FACE_OUT_SIZE, &header_pa)) {
-        return 0;
-    }
-    return header_pa + 0x1f20;
-}
-
-/* Switching off must not leave the last synthetic detection marked valid.
- * The firmware also writes these records, so withdraw only our own bytes. */
-static void zr_face_withdraw(NikonZ9State *s)
+/* The camera moves the crop of the detector picture from frame to frame. What it writes
+ * during one picture counts for the next, so every slot gets the crop that was set when
+ * the slot before it was filled. A slot can be filled twice. */
+static void zr_face_crop_latch(NikonZ9State *s, unsigned slot)
 {
     ZrFaceDetectState *d = &s->zr_face_det;
-    uint8_t current[ZR_FACE_OUT_SIZE];
-    for (unsigned i = 0; i <= G_N_ELEMENTS(zr_face_targets); i++) {
-        uint64_t pa;
-        if (i < G_N_ELEMENTS(zr_face_targets)) {
-            if (!(d->outputs & (1u << i))) {
-                continue;
-            }
-            pa = zr_face_targets[i];
-        } else {
-            if (!d->active_pa || d->active_pa != zr_face_active_pa(s)) {
-                continue;
-            }
-            pa = d->active_pa;
-        }
-        cpu_physical_memory_read(pa, current, sizeof(current));
-        if (!memcmp(current, d->output, sizeof(current))) {
-            /* Leave dimensions and the producer sequence intact. */
-            memset(current + 8, 0, sizeof(current) - 8);
-            cpu_physical_memory_write(pa, current, sizeof(current));
-        }
+    if (slot >= ZR_FACE_SLOTS) { return; }
+    if (slot != d->slot) {
+        memcpy(d->crop[slot], d->crop_next, sizeof(d->crop_next));
+        d->slot = slot;
     }
-    d->outputs = 0;
-    d->active_pa = 0;
+    d->crop_next[0] = s->config150d_words[0][0x170 / 4];
+    d->crop_next[1] = s->config150d_words[0][0x178 / 4];
 }
 
-static int zr_face_center(int value, int extent)
+static ZrIpuView zr_face_view(NikonZ9State *s, uint64_t picture)
 {
-    return CLAMP(value * extent / 1000, 4, extent - 4);
+    ZrIpuView view = { .full_scale = s->config150d_words[0][0x164 / 4],
+                       .full_size = s->config150d_words[0][0x168 / 4] };
+    uint64_t base;
+    uint32_t step;
+    unsigned slots;
+    if (zr_face_va_to_pa(s, picture, 1, &picture) &&
+        zr_lane_slot(s, ZR_FACE_LANE, &base, &step, &slots) && picture >= base &&
+        (picture - base) / step < slots) {
+        view.crop_pos = s->zr_face_det.crop[(picture - base) / step][0];
+        view.crop_scale = s->zr_face_det.crop[(picture - base) / step][1];
+    }
+    return view;                    /* no such picture: scale 0, nothing is found in it */
 }
 
-static void zr_face_detect_tick(NikonZ9State *s)
+/* Faces are given in 1/1000 of the scene, the camera sees the part with the shape of its
+ * full picture (16:9 of a 3:2 scene in VIDEO). */
+static unsigned zr_face_boxes(NikonZ9State *s, ZrIpuBox *box)
 {
-    if (!s->zr_face_det.enabled) {
-        return;
-    }
-    const ZrSceneFace *src = s->zr_face_det.follow_scene
-        ? s->zr_scene.faces : s->zr_face_det.faces;
-    unsigned count = s->zr_face_det.follow_scene
-        ? s->zr_scene.face_count : s->zr_face_det.count;
-    count = MIN(count, ZR_FACE_OUT_MAX);
-
     ZrFaceDetectState *d = &s->zr_face_det;
-    uint8_t *out = d->output;
-    memset(out, 0, ZR_FACE_OUT_SIZE);
-    stl_le_p(out + 0x000, (ZR_FACE_DET_H << 16) | ZR_FACE_DET_W); /* 0x00D80180 */
-    stl_le_p(out + 0x004, ++s->zr_face_det.frame_counter);
-    stl_le_p(out + 0x008, count ? 1 : 0);
-    stl_le_p(out + 0x030, count);
-
+    const ZrSceneFace *src = d->follow_scene ? s->zr_scene.faces : d->faces;
+    const NikonRawPixels *scene = s->raw_pixels;
+    uint32_t full = s->config150d_words[0][0x168 / 4];
+    unsigned x, y, w, h;
+    nikon_raw_aspect_roi(scene, full & 0xffff, full >> 16, &x, &y, &w, &h);
+    unsigned count = !d->enabled || !w || !h ? 0 : d->follow_scene ? s->zr_scene.face_count : d->count;
     for (unsigned i = 0; i < count; i++) {
-        int16_t cx = zr_face_center(src[i].x, ZR_FACE_DET_W);
-        int16_t cy = zr_face_center(src[i].y, ZR_FACE_DET_H);
-        int16_t fw = (int16_t)CLAMP(src[i].w * (int)ZR_FACE_DET_W / 1000, 12, (int)ZR_FACE_DET_W);
-        int16_t fh = (int16_t)CLAMP(src[i].h * (int)ZR_FACE_DET_H / 1000, 12, (int)ZR_FACE_DET_H);
-        uint32_t score = 900 - i * 50;
-        if (i == 0) {
-            zr_face_write_part(out, 0x00c, cx, cy, fw, fh, score);
-        }
-        zr_face_write_part(out, 0x034 + i * 0x24, cx, cy, fw, fh, score);
+        box[i] = zr_ipu_in_part((ZrIpuBox){ src[i].x, src[i].y, src[i].w, src[i].h },
+                                scene->width, scene->height, x, y, w, h);
     }
+    return count;
+}
 
-    /* Write into FECALC OUT (0xA042C8048) and double buffers (0xA04205448 / 0xA04206264) */
-    d->outputs = 0;
-    for (unsigned t = 0; t < G_N_ELEMENTS(zr_face_targets); t++) {
-        if (dma_ram_range(s, zr_face_targets[t], ZR_FACE_OUT_SIZE)) {
-            cpu_physical_memory_write(zr_face_targets[t], out, ZR_FACE_OUT_SIZE);
-            d->outputs |= 1u << t;
+/* Clear an output buffer of a network that is not modelled: it found nothing. */
+static void zr_ipu_clear_output(NikonZ9State *s, const uint8_t *param, unsigned at)
+{
+    uint8_t zero[256] = { 0 };
+    uint64_t pa, bytes = ldl_le_p(param + at + 8);
+    if (bytes > 0x4000 || !zr_face_va_to_pa(s, ldq_le_p(param + at), bytes, &pa)) { return; }
+    for (uint64_t i = 0; i < bytes; i += sizeof(zero)) {
+        cpu_physical_memory_write(pa + i, zero, MIN(sizeof(zero), bytes - i));
+    }
+}
+
+static void zr_ipu_run(NikonZ9State *s, uint32_t net, uint64_t param, uint32_t size)
+{
+    ZrFaceDetectState *d = &s->zr_face_det;
+    ZrIpuView view;
+    ZrIpuBox box[ZR_SCENE_MAX_FACES];
+    unsigned count = zr_face_boxes(s, box);
+    uint8_t p[0xc0] = { 0 }, q[0xc0];
+    uint64_t pa, out;
+    if (size > sizeof(p) || !zr_face_va_to_pa(s, param, size, &pa)) { return; }
+    cpu_physical_memory_read(pa, p, size);
+
+    if ((net == ZR_IPU_NET_PEOPLE || net == ZR_IPU_NET_ANIMAL || net == ZR_IPU_NET_VEHICLE) && size == 0xa8) {
+        uint8_t list[ZR_IPU_LIST_BYTES], number[4];
+        view = zr_face_view(s, ldq_le_p(p + 8));
+        unsigned n = zr_ipu_people(list, &view, box, net == ZR_IPU_NET_PEOPLE ? count : 0,
+                                   ldl_le_p(p + 0x10), ldl_le_p(p + 0x14));
+        if (ldl_le_p(p + 0x80) != sizeof(list) ||
+            !zr_face_va_to_pa(s, ldq_le_p(p + 0x78), sizeof(list), &out)) { return; }
+        stl_le_p(number, n);
+        cpu_physical_memory_write(out, list, sizeof(list));
+        cpu_physical_memory_write(pa + 0x40, number, sizeof(number));
+        if (net == ZR_IPU_NET_PEOPLE) {
+            d->jobs++;
+            d->detections += n;
+            d->seen = n;
+            d->pending = false;
         }
+    } else if (net == ZR_IPU_NET_EYE && size == 0xc0) {
+        /* +0 the face: picture +8, its size +20, centre +28; +8 and +10 a network each */
+        uint8_t eyes[ZR_IPU_EYES_BYTES];
+        uint64_t block;
+        if (!zr_face_va_to_pa(s, ldq_le_p(p), 0x30, &block)) { return; }
+        cpu_physical_memory_read(block, q, 0x30);
+        view = zr_face_view(s, ldq_le_p(q + 8));
+        d->eyes += zr_ipu_eyes(eyes, &view, box, count, ldl_le_p(q + 0x20), ldl_le_p(q + 0x24),
+                               ldl_le_p(q + 0x28), ldl_le_p(q + 0x2c));
+        if (zr_face_va_to_pa(s, ldq_le_p(p + 8), sizeof(q), &block)) {
+            cpu_physical_memory_read(block, q, sizeof(q));
+            zr_ipu_clear_output(s, q, 0x68);
+            zr_ipu_clear_output(s, q, 0x78);
+        }
+        if (!zr_face_va_to_pa(s, ldq_le_p(p + 0x10), sizeof(q), &block)) { return; }
+        cpu_physical_memory_read(block, q, sizeof(q));
+        zr_ipu_clear_output(s, q, 0x98);
+        if (ldl_le_p(q + 0x90) == sizeof(eyes) &&
+            zr_face_va_to_pa(s, ldq_le_p(q + 0x88), sizeof(eyes), &out)) {
+            cpu_physical_memory_write(out, eyes, sizeof(eyes));
+        }
+    } else if (net == ZR_IPU_NET_SKY && size == 0xa0) {
+        zr_ipu_clear_output(s, p, 0x40);
+        zr_ipu_clear_output(s, p, 0x60);
+        zr_ipu_clear_output(s, p, 0x70);
+    } else if ((net == ZR_IPU_NET_DEPTH || net == ZR_IPU_NET_DEPTH2) && size == 0xb8) {
+        zr_ipu_clear_output(s, p, 0x50);
+    } else {
+        fprintf(stderr, "Z9_IPU_UNKNOWN net=%x size=%x\n", net, size);
     }
-    d->active_pa = zr_face_active_pa(s);
-    if (d->active_pa) {
-        cpu_physical_memory_write(d->active_pa, out, ZR_FACE_OUT_SIZE);
-        d->a58_injections++;
+}
+
+static void zr_ipu_irq_update(NikonZ9State *s)
+{
+    qemu_set_irq(s->zr_ipu_irq, !!(zr_ipu_status(&s->zr_ipu) & s->ipu_config[0x1c / 4]));
+}
+
+static void zr_ipu_schedule(NikonZ9State *s, int64_t ns)
+{
+    timer_mod(s->zr_ipu_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
+}
+
+static void zr_ipu_tick(void *opaque)
+{
+    NikonZ9State *s = opaque;
+    ZrIpuMsg job;
+    if (s->zr_ipu.starting) {
+        zr_ipu_boot(&s->zr_ipu);
+    } else if (zr_ipu_take_job(&s->zr_ipu, &job)) {
+        zr_ipu_run(s, job.w[0], job.w[1] | (uint64_t)job.w[2] << 32, job.w[3]);
+        zr_ipu_post(&s->zr_ipu, job.w[0], job.w);
     }
-    if (d->outputs || d->active_pa) {
-        d->injections++;
+    if (s->zr_ipu.job_count) { zr_ipu_schedule(s, ZR_IPU_JOB_NS); }
+    zr_ipu_irq_update(s);
+}
+
+/* 15d80084: 1 holds the IPU in reset, 0 starts the loaded code. */
+static void zr_ipu_hold(NikonZ9State *s, bool hold)
+{
+    zr_ipu_reset(&s->zr_ipu);
+    timer_del(s->zr_ipu_timer);
+    if (!hold) {
+        s->zr_ipu.starting = 1;
+        zr_ipu_schedule(s, ZR_IPU_BOOT_NS);
     }
-    d->pending = !d->outputs && !d->active_pa;
-    d->scene_epoch = s->zr_scene.epoch;
+    zr_ipu_irq_update(s);
 }
 
 static char *get_zr_faces(Object *obj, Error **errp)
@@ -210,8 +241,7 @@ static void set_zr_faces(Object *obj, const char *value, Error **errp)
     }
     g_free(s->zr_face_det.spec);
     if (!value || !*value || strcmp(value, "off") == 0 || strcmp(value, "none") == 0) {
-        zr_face_withdraw(s);
-        s->zr_face_det.pending = false;
+        s->zr_face_det.pending = true;
         s->zr_face_det.spec = g_strdup("off");
         s->zr_face_det.enabled = false;
         s->zr_face_det.follow_scene = false;
@@ -245,28 +275,21 @@ static void set_zr_faces(Object *obj, const char *value, Error **errp)
 static char *get_zr_faces_state(Object *obj, Error **errp)
 {
     NikonZ9State *s = NIKON_Z9_LAB(obj);
-    const ZrSceneFace *src = s->zr_face_det.follow_scene
-        ? s->zr_scene.faces : s->zr_face_det.faces;
-    unsigned requested = s->zr_face_det.follow_scene
-        ? s->zr_scene.face_count : s->zr_face_det.count;
-    unsigned count = MIN(requested, ZR_FACE_OUT_MAX);
-    bool pending = s->zr_face_det.pending || (s->zr_face_det.follow_scene &&
-                   s->zr_face_det.scene_epoch != s->zr_scene.epoch);
+    ZrFaceDetectState *d = &s->zr_face_det;
+    ZrIpuBox box[ZR_SCENE_MAX_FACES];
+    unsigned count = zr_face_boxes(s, box);
     GString *out = g_string_new(NULL);
     g_string_append_printf(out,
-        "{\"enabled\":%s,\"spec\":\"%s\",\"follow_scene\":%s,\"count\":%u"
-        ",\"source_count\":%u,\"pending\":%s,\"last_output_mask\":%u,\"last_a58\":%s"
-        ",\"injections\":%" PRIu64 ",\"a58_injections\":%" PRIu64 ",\"faces\":[",
-        s->zr_face_det.enabled ? "true" : "false",
-        s->zr_face_det.spec ? s->zr_face_det.spec : "off",
-        s->zr_face_det.follow_scene ? "true" : "false",
-        count, requested, pending ? "true" : "false", s->zr_face_det.outputs,
-        s->zr_face_det.active_pa ? "true" : "false",
-        s->zr_face_det.injections, s->zr_face_det.a58_injections);
-    for (unsigned i = 0; i < count && i < ZR_SCENE_MAX_FACES; i++) {
-        g_string_append_printf(out, "%s{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"det_cx\":%d,\"det_cy\":%d}",
-            i ? "," : "", src[i].x, src[i].y, src[i].w, src[i].h,
-            zr_face_center(src[i].x, ZR_FACE_DET_W), zr_face_center(src[i].y, ZR_FACE_DET_H));
+        "{\"enabled\":%s,\"spec\":\"%s\",\"follow_scene\":%s,\"count\":%u,\"pending\":%s"
+        ",\"ipu_boots\":%" PRIu64 ",\"ipu_jobs\":%" PRIu64 ",\"ipu_dropped\":%" PRIu64
+        ",\"people_jobs\":%" PRIu64 ",\"in_picture\":%u,\"detections\":%" PRIu64
+        ",\"eyes\":%" PRIu64 ",\"faces\":[",
+        d->enabled ? "true" : "false", d->spec ? d->spec : "off", d->follow_scene ? "true" : "false",
+        count, d->pending ? "true" : "false", s->zr_ipu.boots, s->zr_ipu.jobs, s->zr_ipu.dropped,
+        d->jobs, d->seen, d->detections, d->eyes);
+    for (unsigned i = 0; i < count; i++) {
+        g_string_append_printf(out, "%s{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d}",
+                               i ? "," : "", box[i].x, box[i].y, box[i].w, box[i].h);
     }
     g_string_append(out, "]}");
     return g_string_free(out, false);

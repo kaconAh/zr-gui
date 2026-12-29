@@ -916,7 +916,7 @@
     ]
   },
   "standby-1m": {
-    "description": "Custom c3 Power off delay > Standby timer = 1 min (factory value; option 3 from the list top: 10 s, 20 s, 30 s, 1 min). Used by POST /api/settings/save: the standby shutdown is when the firmware writes its settings to NOR. Do not press keys afterwards if you want the shutdown.",
+    "description": "Custom c3 Power off delay > Standby timer = 1 min (factory value; option 3 from the list top: 10 s, 20 s, 30 s, 1 min). The firmware also writes its settings to NOR on the way to standby. Do not press keys afterwards if you want the shutdown.",
     "steps": [
       {
         "op": "menu_item",
